@@ -3,7 +3,8 @@
 > 目标目录：`.rteam/`（当前工作区下）
 > 计划文件：`plan/rteam-phase-1.md`
 > 探查报告：`plan/rteam-phase-1-probe-report.md`（任务组 1 已完成并确认）
-> 当前阶段：任务组 3 已完成；任务组 4 尚未开始。任务组 1 的残余验证项见下文。
+> 实施报告（任务组 2/3）：`plan/rteam-phase-1-task-groups-2-3-report.md`
+> 当前阶段：任务组 4 已完成；任务组 5 尚未开始。任务组 1 的部分残余验证项仍待任务组 5 复验。
 
 ---
 
@@ -196,7 +197,7 @@
 - **主要结论**：见 1.3。
 - **残余验证项**（不阻塞任务组 2，但必须在任务组 3/4/5 实现前完成）：
   - [ ] RPC 模式下员工扩展调用 `ctx.compact()` 的真实行为：在安全点调度、compaction 完成、handoff、shutdown、supervisor/wrapper 续跑/重启。
-  - [ ] 严格 `--tools` allowlist 与员工扩展工具的兼容性：确认 `rteam` 强制存在，员工独有扩展工具按配置显式启用。
+  - [x] 严格 `--tools` allowlist 与员工扩展工具的兼容性：1.7.0 真实 delegate 已用生成扩展 + `--tools` 调用 `rteam action=list` 并成功返回；`rteam` 仍由核心强制加入。
   - [ ] 每个 compact 事件一代在 TUI 中的多次重启路径：`session_compact` → 最近安全点 handoff → 新代 → 自动继续；确认不会丢失当前任务。
   - [ ] RPC `consult` 临时 session 的最终消息提取、UI 自动拒绝、临时文件清理。
   - [ ] 若以上任一项失败，按第 3 节汇报，不擅自改变宏观决策。
@@ -297,39 +298,42 @@
 
 ---
 
-### 📦 任务组 4：员工侧 `rteam-agent` 薄扩展
+### ✅ 任务组 4：员工侧 `rteam-agent` 薄扩展
 
 - **难度评级**：⭐⭐⭐ [困难]
 - **目标**：让员工在自己的 pi 会话内使用 `rteam` 工具，并在权限控制下派活、咨询、compact。
 - **具体行动项**：
-  - [ ] 实现扩展入口，注册单个 `rteam` 工具，使用 `action` 枚举统一分发：
+  - [x] 实现扩展入口，注册单个 `rteam` 工具，使用 `action` 枚举统一分发：
     - `list` / `show` / `history`
     - `delegate`
     - `consult`
     - `compact`（`target: "self"` 或员工名）
     - `recruit` / `update` / `fire`（受 `manage` 权限控制）
-  - [ ] 实现调用方身份：
+  - [x] 实现调用方身份：
     - 为每个员工生成一个薄 wrapper 扩展，或在员工 profile 中注入员工名/公司目录；
     - CLI 启动子进程时同时设置 `RTEAM_EMPLOYEE` 等环境变量作为辅助；
     - 不信任模型传入的“我是谁”，调用方身份必须来自扩展/进程环境。
-  - [ ] 实现权限检查：
+  - [x] 实现权限检查：
     - `delegate`/`consult` 默认允许；
     - `compact_self` 默认允许；
     - `compact_other` 默认拒绝，读取调用方配置；
     - `manage` 默认拒绝；
     - 目标员工不存在、inactive、被锁定时返回明确错误。
-  - [ ] `delegate` / `consult` 复用 CLI 核心 RPC 运行器，避免重复实现。
-  - [ ] `compact_self` 在安全点执行：
+  - [x] `delegate` / `consult` 复用 CLI 核心 RPC 运行器，避免重复实现。
+  - [x] `compact_self` 在安全点执行：
     - 工具调用只做权限校验并写入 compact request（custom entry 或 handoff 请求），返回“将在最近安全点执行”；
     - 扩展监听 `turn_end` / `agent_settled`，在安全点调用 `ctx.compact()`；
     - RPC/TUI 进程保持存活，让 compaction 完成；`session_compact` 后写 handoff；
     - RPC supervisor 或 `rteam chat` wrapper 创建新代并继续任务/重启 TUI；
     - 不假设工具调用内能同步完成 compaction。
-  - [ ] `compact_other` 通过核心库启动短命 RPC，不直接操作目标 session 文件；目标忙碌时排队。
-  - [ ] 实现 `tool_call` 路径保护 hook：用 realpath 阻止 `write`/`edit` 写入 `.rteam`（含嵌套 `ctx.executeTool`）；对 `bash` 做尽力检测并在文档说明限制。
-  - [ ] 确保扩展不会与工作区 `.pi` 扩展冲突；员工 profile 中只加载需要的扩展。
-  - [ ] 确保 `rteam` 始终在严格 `--tools` allowlist 中。
-  - [ ] 为权限矩阵、action 分发、路径保护、安全点 compact 写测试。
+  - [x] `compact_other` 通过核心库启动短命 RPC，不直接操作目标 session 文件；目标忙碌时排队。
+  - [x] 实现 `tool_call` 路径保护 hook：用 realpath 阻止 `write`/`edit` 写入 `.rteam`（含嵌套 `ctx.executeTool`）；对 `bash` 做尽力检测并在文档说明限制。
+  - [x] 确保扩展不会与工作区 `.pi` 扩展冲突；员工 profile 中只加载需要的扩展。
+  - [x] 确保 `rteam` 始终在严格 `--tools` allowlist 中。
+  - [x] 为权限矩阵、action 分发、路径保护、安全点 compact 写测试。
+- **实现位置（2026-11）**：`src/agent-extension.ts`（员工侧工具/权限/安全点/路径 hook）、`src/scaffold.ts`（生成并刷新每员工 wrapper）、`src/compact-request.ts`（RPC 任务边界 compact request）、`src/runtime.ts`（delegate 消费请求并创建新代）、`src/guard.ts`（write/edit realpath + bash 尽力启发式）；测试在 `test/agent-extension.test.ts`、`test/guard.test.ts`、`test/runtime.test.ts`、`test/scaffold.test.ts`。
+- **验证**：`npm run typecheck` 通过；`npm test` 71 项通过；真实 pi 1.7.0 员工扩展已通过 RPC 和 TUI 调用 `rteam action=list`，通过真实 `delegate`/`consult` action 完成嵌套调用，并验证 write 到 `.rteam` 被 `tool_call` hook 拦截。TUI 安全点 handoff 由单测覆盖，`rteam chat` 的代际重启由 fake TUI 覆盖。
+- **实现说明（D2）**：TUI 中 `compact_self` 在 `turn_end` 调用 `ctx.compact()`，`session_compact` 后写 handoff 并 shutdown；RPC/delegate 中工具只写 `sessions/compact-request.json`，由 `rteam delegate` 在当前任务 settle 后用 RPC `compact` 消费并创建新代。这是任务组 1 D2 的推荐路径（任务边界 compact），不是从 JSON `ctx.compact()` 静默降级；D2 仍需用户最终确认。任务组 5 的 supervisor 将扩展到自动 compact 和任务续跑。
 - **验收标准**：
   - 员工可以调用 `rteam delegate/consult` 并拿到结果；
   - 员工可以 `compact_self`，在安全点创建新代，且不会破坏同一个员工的并发任务；
@@ -344,7 +348,7 @@
 - **难度评级**：⭐⭐⭐ [困难]
 - **目标**：实现“每个 compact 事件创建一代 + 安全点立即转生”，包括非交互任务续跑和交互 TUI 重启。
 - **具体行动项**：
-  - [ ] 实现 B2 generation 文件构造器：
+  - [x] 实现 B2 generation 文件构造器（任务组 3 提前完成）：
     - 读取旧 session active branch，找到最新 compaction；
     - 保留 `firstKeptEntryId` 到 compaction 之间的消息，跳过 label/session_info/system；
     - 写入新 header + 保留消息 + compaction（删除旧 `systemMessage`）；
@@ -352,7 +356,7 @@
     - 保留 compaction 之后的条目；
     - 原子写入 `sessions/gen-XXXX.jsonl`，禁止覆盖已有代；
     - 用 `SessionManager.open` 或 pi 实际打开校验。
-  - [ ] 实现代际元数据更新：
+  - [x] 实现代际元数据更新（任务组 3 提前完成）：
     - 旧代标记 archived；
     - 新代加入 generations 列表；
     - current pointer 原子更新；

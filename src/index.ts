@@ -13,6 +13,8 @@ export * from "./guard.js";
 export * from "./lock.js";
 export * from "./generation-builder.js";
 export * from "./handoff.js";
+export * from "./compact-request.js";
+export * from "./agent-extension.js";
 export * from "./rpc.js";
 export * from "./runtime.js";
 export * from "./chat.js";

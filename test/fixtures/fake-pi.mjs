@@ -8,6 +8,7 @@ function arg(name) {
   return index >= 0 ? args[index + 1] : undefined;
 }
 const session = arg("--session");
+const agentDir = arg("--agent-dir");
 const mode = arg("--mode");
 const logPath = process.env.FAKE_PI_LOG;
 function log(record) {
@@ -22,6 +23,21 @@ function readSessionEntries() {
   return fs.readFileSync(session, "utf8").split("\n").filter((line) => line.trim()).map((line) => {
     try { return JSON.parse(line); } catch { return undefined; }
   }).filter(Boolean);
+}
+function writeCompactRequest() {
+  if (process.env.FAKE_PI_WRITE_COMPACT_REQUEST !== "1" || !agentDir) return;
+  const target = path.join(agentDir, "sessions", "compact-request.json");
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, `${JSON.stringify({
+    schemaVersion: 1,
+    employee: path.basename(agentDir),
+    requestedAt: new Date().toISOString(),
+    reason: "self",
+    mode: "rpc",
+  })}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, target);
+  log({ event: "compact-request", target });
 }
 function writeHandoff() {
   const target = handoffPath();
@@ -88,6 +104,7 @@ if (mode !== "rpc") {
   };
   const beginPrompt = (command) => {
     log({ event: "prompt", message: command.message });
+    writeCompactRequest();
     respond(command, true, { disposition: "started" });
     const promptMode = process.env.FAKE_PI_PROMPT_MODE ?? "normal";
     if (promptMode === "error") {

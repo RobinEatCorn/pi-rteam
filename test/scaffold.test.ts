@@ -5,7 +5,7 @@ import test from "node:test";
 import { isRteamError } from "../src/errors.js";
 import { loadEmployee } from "../src/employee.js";
 import { inspectSessionFile, readSessionHeader } from "../src/generation.js";
-import { recruitEmployee } from "../src/scaffold.js";
+import { agentExtensionIdentity, ensureRteamAgentExtension, recruitEmployee } from "../src/scaffold.js";
 import { makeWorkspace, readJson, readText, recruitTestEmployee } from "./helpers.js";
 
 test("recruit creates a complete pi agentDir profile", () => {
@@ -23,6 +23,7 @@ test("recruit creates a complete pi agentDir profile", () => {
       "sessions/gen-0001.jsonl",
       "skills",
       "extensions",
+      "extensions/rteam-agent.ts",
       "auth.json",
       "models.json",
     ]) {
@@ -37,6 +38,11 @@ test("recruit creates a complete pi agentDir profile", () => {
     assert.equal(employee.metadata.permissions.manage, false);
     assert.deepEqual(employee.metadata.tools, { allow: [], deny: [], extensions: ["rteam"] });
     assert.ok(readText(join(dir, "AGENTS.md")).includes("alice"));
+    const extension = readText(join(dir, "extensions", "rteam-agent.ts"));
+    assert.match(extension, /@rteam-generated/);
+    assert.match(extension, /createRteamAgentExtension/);
+    assert.match(extension, /"employee": "alice"/);
+    assert.match(extension, /"companyDir":/);
     assert.equal(readJson(join(dir, "settings.json")).compaction !== undefined, true);
     assert.equal((readJson(join(dir, "settings.json")).compaction as { enabled: boolean }).enabled, false);
     assert.ok(lstatSync(join(dir, "auth.json")).isSymbolicLink());
@@ -99,6 +105,21 @@ test("recruit installs skills through a temp directory and leaves no temp files"
     assert.ok(existsSync(join(skillDir, "references", "note.txt")));
     const entries = readdirSync(join(result.employee.employeeDir, "skills"));
     assert.equal(entries.some((entry) => entry.startsWith(".tmp-")), false);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("rteam-agent wrapper refresh leaves a custom extension untouched", () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const extension = join(recruited.employee.employeeDir, "extensions", "rteam-agent.ts");
+    writeFileSync(extension, "// custom extension\nexport default function () {}\n", "utf8");
+    const result = ensureRteamAgentExtension(agentExtensionIdentity(workspace.root, "alice"));
+    assert.equal(result.written, false);
+    assert.equal(result.skippedCustom, true);
+    assert.match(readText(extension), /custom extension/);
   } finally {
     workspace.cleanup();
   }

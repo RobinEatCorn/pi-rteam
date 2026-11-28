@@ -5,6 +5,8 @@ import { resolve } from "node:path";
 import type { LoadedEmployee } from "./types.js";
 import { RteamError, asErrorMessage } from "./errors.js";
 import { loadEmployee } from "./employee.js";
+import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
+import { removeCompactRequest } from "./compact-request.js";
 import { createEmployeeLock } from "./lock.js";
 import {
   buildGenerationFromCompaction,
@@ -172,8 +174,13 @@ export async function chatEmployee(
       if (!employee.metadata.active) {
         throw new RteamError("EMPLOYEE_INACTIVE", `Employee "${targetName}" is inactive`);
       }
+      const extension = ensureRteamAgentExtension(agentExtensionIdentity(workspaceRoot, targetName));
+      if (extension.skippedCustom) {
+        process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
+      }
       const tools = allowlistFor(employee);
       removeHandoff(employee.employeeDir);
+      removeCompactRequest(employee.employeeDir);
       const exit = await runTui(employee, tools, options);
       const handoff = readHandoff(employee.employeeDir);
 

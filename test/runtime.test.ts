@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { isRteamError } from "../src/errors.js";
@@ -60,6 +60,41 @@ test("delegate sends a caller-aware task and returns final text/usage", async ()
     assert.ok(prompt);
     assert.match(String(prompt.message), /delegated task from bob/);
     assert.match(String(prompt.message), /A short report/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate consumes a compact_self request at the task boundary", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    addSessionEntries(workspace.root, recruited.sessionFile);
+    const log = join(workspace.root, "self-compact.log");
+    const result = await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "Do the thing, then compact at the boundary." },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, {
+          FAKE_PI_REPLY: "SELF-COMPACT-OK",
+          FAKE_PI_WRITE_COMPACT_REQUEST: "1",
+        }),
+        timeoutMs: 3_000,
+      },
+    );
+    assert.equal(result.text, "SELF-COMPACT-OK");
+    assert.equal(result.compactSelf, true);
+    assert.equal(result.compactError, undefined);
+    assert.equal(result.generation, 2);
+    assert.equal(result.compactions, 1);
+    assert.match(result.sessionFile, /sessions[\\/]gen-0002\.jsonl$/);
+    assert.equal(existsSync(join(recruited.employee.employeeDir, "sessions", "compact-request.json")), false);
+    assert.match(readFileSync(result.sessionFile, "utf8"), /FAKE-COMPACTION-SUMMARY/);
+    const entries = readLog(log);
+    assert.ok(entries.some((entry) => entry.event === "compact-request"));
+    assert.ok(entries.some((entry) => entry.event === "compaction"));
   } finally {
     workspace.cleanup();
   }

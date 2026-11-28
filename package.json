@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./agent-extension": {
+      "types": "./dist/agent-extension.d.ts",
+      "import": "./dist/agent-extension.js"
     }
   },
   "bin": {

@@ -17,6 +17,17 @@ export interface ToolCallBlock {
 const PROTECTED_TOOL_NAMES = new Set(["write", "edit"]);
 
 /**
+ * Best-effort bash heuristic. Shell execution cannot be reliably sandboxed by
+ * inspecting a command string, so this only catches obvious direct writes to
+ * .rteam. Scripts, base64, symlinks, and child processes can bypass it.
+ */
+const BASH_WRITE_COMMAND_RE =
+  /(^|[;&|]\s*)(?:rm|mv|cp|touch|mkdir|truncate|dd|tee|chmod|chown|ln|sed\s+-i|perl\s+-i)\b/i;
+const BASH_REDIRECT_TO_COMPANY_RE =
+  /(?:^|[^>])>{1,2}\s*[^\s;&|]*\.rteam(?:[\\/]|\s|$)/i;
+const BASH_COMPANY_REDIRECT_RE = /\.rteam[^\s;&|]*\s*>{1,2}/i;
+
+/**
  * Resolve a possibly non-existent path through the nearest existing ancestor.
  * This defeats symlink bypasses such as workspace/company-link -> .rteam.
  */
@@ -61,8 +72,8 @@ export function protectedPathReason(toolName: string, targetPath: string): strin
 }
 
 /**
- * Hook helper for the rteam-agent extension. Only write/edit are guarded;
- * bash cannot be reliably constrained (documented limitation).
+ * Hook helper for write/edit. bash is covered separately by a best-effort
+ * heuristic in checkProtectedBash; neither is a security boundary.
  */
 export function checkProtectedWrite(
   toolName: string,
@@ -72,9 +83,43 @@ export function checkProtectedWrite(
   if (!PROTECTED_TOOL_NAMES.has(toolName)) return undefined;
   if (typeof input !== "object" || input === null) return undefined;
   const target = (input as { path?: unknown }).path;
-  if (typeof target !== "string" || target.length === 0) return undefined;
-  if (!isProtectedCompanyPath(target, options)) return undefined;
-  return { block: true, reason: protectedPathReason(toolName, target) };
+  const rawPath = target ?? (input as { file_path?: unknown }).file_path;
+  if (typeof rawPath !== "string" || rawPath.length === 0) return undefined;
+  // Pi strips a leading @ for built-in path tools; mirror it before resolving.
+  const pathValue = rawPath.startsWith("@") ? rawPath.slice(1) : rawPath;
+  if (!isProtectedCompanyPath(pathValue, options)) return undefined;
+  return { block: true, reason: protectedPathReason(toolName, pathValue) };
+}
+
+/**
+ * Heuristic bash guard. It blocks only commands that both mention .rteam and
+ * look like a direct write/mutation. This is intentionally conservative about
+ * false positives, not a security boundary.
+ */
+export function checkProtectedBash(input: unknown): ToolCallBlock | undefined {
+  if (typeof input !== "object" || input === null) return undefined;
+  const command = (input as { command?: unknown }).command;
+  if (typeof command !== "string" || !command.includes(".rteam")) return undefined;
+  const looksLikeWrite =
+    BASH_WRITE_COMMAND_RE.test(command) ||
+    BASH_REDIRECT_TO_COMPANY_RE.test(command) ||
+    BASH_COMPANY_REDIRECT_RE.test(command);
+  if (!looksLikeWrite) return undefined;
+  return {
+    block: true,
+    reason:
+      "BLOCKED: bash may not modify .rteam (best-effort heuristic; shell execution cannot be fully sandboxed)",
+  };
+}
+
+/** Path guard entry point used by the rteam-agent extension. */
+export function checkProtectedToolCall(
+  toolName: string,
+  input: unknown,
+  options: PathGuardOptions = {},
+): ToolCallBlock | undefined {
+  if (toolName === "bash") return checkProtectedBash(input);
+  return checkProtectedWrite(toolName, input, options);
 }
 
 export function assertNotProtectedPath(

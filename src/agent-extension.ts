@@ -1,0 +1,801 @@
+import type {
+  EmployeeListEntry,
+  EmployeePermissions,
+  EmployeeToolConfig,
+  GenerationInspection,
+  LoadedEmployee,
+} from "./types.js";
+import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
+import { hasPermission } from "./permissions.js";
+import {
+  getEmployeeDetails,
+  getEmployeeHistory,
+  listEmployees,
+  loadEmployee,
+} from "./employee.js";
+import {
+  consultMany,
+  compactEmployee,
+  delegateEmployee,
+  type ConsultManyResult,
+  type CompactResult,
+  type DelegateResult,
+  type TaskRunnerOptions,
+} from "./runtime.js";
+import { recruitEmployee } from "./scaffold.js";
+import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
+import { checkProtectedToolCall } from "./guard.js";
+import { writeHandoff } from "./handoff.js";
+import {
+  compactRequestPath,
+  createCompactRequest,
+  writeCompactRequest,
+} from "./compact-request.js";
+import { RTEAM_TOOL_NAME } from "./tools.js";
+
+/**
+ * The generated employee wrapper supplies these values. The model can never
+ * choose the caller identity through tool arguments.
+ */
+export interface RteamAgentIdentity {
+  employee: string;
+  workspaceRoot: string;
+  companyDir: string;
+  employeeDir: string;
+}
+
+export interface RteamAgentOperations {
+  loadEmployee: typeof loadEmployee;
+  listEmployees: typeof listEmployees;
+  getEmployeeDetails: typeof getEmployeeDetails;
+  getEmployeeHistory: typeof getEmployeeHistory;
+  delegateEmployee: typeof delegateEmployee;
+  consultMany: typeof consultMany;
+  compactEmployee: typeof compactEmployee;
+  recruitEmployee: typeof recruitEmployee;
+  updateEmployee: typeof updateEmployee;
+  fireEmployee: typeof fireEmployee;
+}
+
+const DEFAULT_OPERATIONS: RteamAgentOperations = {
+  loadEmployee,
+  listEmployees,
+  getEmployeeDetails,
+  getEmployeeHistory,
+  delegateEmployee,
+  consultMany,
+  compactEmployee,
+  recruitEmployee,
+  updateEmployee,
+  fireEmployee,
+};
+
+export interface RteamAgentOptions {
+  operations?: Partial<RteamAgentOperations>;
+  now?: () => Date;
+}
+
+export interface RteamPiApi {
+  registerTool(definition: RteamToolDefinition): void;
+  on(event: string, handler: (event: any, ctx: any) => unknown): () => void;
+  appendEntry(customType: string, data?: unknown): string;
+}
+
+export interface RteamToolContext {
+  mode: "tui" | "rpc" | "json" | "print";
+  cwd: string;
+  ui: {
+    notify(message: string, type?: "info" | "warning" | "error"): void;
+  };
+  compact(options: {
+    customInstructions?: string;
+    onComplete?: (result: unknown) => void;
+    onError?: (error: Error) => void;
+  }): void;
+  shutdown(): void;
+}
+
+export interface RteamToolDefinition {
+  name: string;
+  label: string;
+  description: string;
+  promptSnippet: string;
+  promptGuidelines: string[];
+  parameters: Record<string, unknown>;
+  executionMode: "sequential";
+  execute(
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: ((update: unknown) => void) | undefined,
+    ctx: RteamToolContext,
+  ): Promise<{
+    content: Array<{ type: "text"; text: string }>;
+    details: Record<string, unknown>;
+    isError?: boolean;
+  }>;
+}
+
+const ACTIONS = [
+  "list",
+  "show",
+  "history",
+  "delegate",
+  "consult",
+  "compact",
+  "recruit",
+  "update",
+  "fire",
+] as const;
+
+const RTEAM_TOOL_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    action: { type: "string", enum: [...ACTIONS, "compact_self"] },
+    target: {
+      anyOf: [
+        { type: "string" },
+        { type: "array", items: { type: "string" }, minItems: 1 },
+      ],
+    },
+    name: { type: "string" },
+    task: { type: "string" },
+    expectedOutput: { type: "string" },
+    question: { type: "string" },
+    description: { type: "string" },
+    agentsMd: { type: "string" },
+    model: { type: "string" },
+    permissions: {
+      type: "object",
+      additionalProperties: { type: "boolean" },
+    },
+    tools: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        allow: { type: "array", items: { type: "string" } },
+        deny: { type: "array", items: { type: "string" } },
+        extensions: { type: "array", items: { type: "string" } },
+      },
+    },
+    settings: { type: "object", additionalProperties: true },
+    includeInactive: { type: "boolean" },
+    purge: { type: "boolean" },
+    confirmPurge: { type: "boolean" },
+    timeoutSeconds: { type: "number" },
+    lockTimeoutSeconds: { type: "number" },
+    concurrency: { type: "number" },
+  },
+  required: ["action"],
+};
+
+function stringParam(params: Record<string, unknown>, field: string): string | undefined {
+  const value = params[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new RteamError("INVALID_INPUT", `${field} must be a string`);
+  }
+  return value;
+}
+
+function booleanParam(params: Record<string, unknown>, field: string): boolean | undefined {
+  const value = params[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new RteamError("INVALID_INPUT", `${field} must be true or false`);
+  }
+  return value;
+}
+
+function numberParam(params: Record<string, unknown>, field: string): number | undefined {
+  const value = params[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new RteamError("INVALID_INPUT", `${field} must be a finite number`);
+  }
+  return value;
+}
+
+function secondsToMs(value: number | undefined, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (value <= 0) throw new RteamError("INVALID_INPUT", `${field} must be greater than zero`);
+  return Math.round(value * 1000);
+}
+
+function targetValue(params: Record<string, unknown>): unknown {
+  return params.target ?? params.name;
+}
+
+function targetsOf(params: Record<string, unknown>, field = "target"): string[] {
+  const value = targetValue(params);
+  if (typeof value === "string" && value.trim().length > 0) return [value.trim()];
+  if (Array.isArray(value) && value.length > 0) {
+    if (value.some((entry) => typeof entry !== "string" || entry.trim().length === 0)) {
+      throw new RteamError("INVALID_INPUT", `${field} must contain non-empty employee names`);
+    }
+    return value.map((entry) => (entry as string).trim());
+  }
+  throw new RteamError("INVALID_INPUT", `${field} is required`);
+}
+
+function oneTargetOf(params: Record<string, unknown>, fallback: string, field = "target"): string {
+  const value = targetValue(params);
+  if (value === undefined) return fallback;
+  const targets = targetsOf(params, field);
+  if (targets.length !== 1) {
+    throw new RteamError("INVALID_INPUT", `${field} must name exactly one employee`);
+  }
+  return targets[0] as string;
+}
+
+function runnerOptions(params: Record<string, unknown>, signal?: AbortSignal): TaskRunnerOptions {
+  const timeoutMs = secondsToMs(numberParam(params, "timeoutSeconds"), "timeoutSeconds");
+  const lockTimeoutMs = secondsToMs(numberParam(params, "lockTimeoutSeconds"), "lockTimeoutSeconds");
+  return {
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
+    ...(signal === undefined ? {} : { signal }),
+  };
+}
+
+function permissionsParam(params: Record<string, unknown>): Partial<EmployeePermissions> | undefined {
+  const value = params.permissions;
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new RteamError("INVALID_INPUT", "permissions must be an object");
+  }
+  return value as Partial<EmployeePermissions>;
+}
+
+function toolsParam(params: Record<string, unknown>): Partial<EmployeeToolConfig> | undefined {
+  const value = params.tools;
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new RteamError("INVALID_INPUT", "tools must be an object");
+  }
+  return value as Partial<EmployeeToolConfig>;
+}
+
+function requireActive(caller: LoadedEmployee): void {
+  if (!caller.metadata.active) {
+    throw new RteamError("EMPLOYEE_INACTIVE", `Employee "${caller.metadata.name}" is inactive`);
+  }
+}
+
+function assertPermission(caller: LoadedEmployee, permission: keyof EmployeePermissions): void {
+  if (!hasPermission(caller.metadata.permissions, permission)) {
+    throw new RteamError(
+      "PERMISSION_DENIED",
+      `Employee "${caller.metadata.name}" does not have permission "${permission}"`,
+    );
+  }
+}
+
+function formatUsage(result: { usage: { totalTokens: number; cost: number } }): string {
+  return `${result.usage.totalTokens} tokens, $${result.usage.cost.toFixed(4)}`;
+}
+
+function formatDelegate(result: DelegateResult): string {
+  const parts = [`Delegated to ${result.target} (from ${result.from}).`, result.text];
+  if (result.compactSelf) {
+    parts.push(`Compaction completed at the task boundary: generation ${result.generation}.`);
+  }
+  if (result.compactError) {
+    parts.push(`Compaction request failed: ${result.compactError}`);
+  }
+  return parts.join("\n\n");
+}
+
+function formatConsult(results: ConsultManyResult[]): string {
+  return results
+    .map((entry) => {
+      if (entry.error) return `${entry.target}: ERROR: ${entry.error}`;
+      const result = entry.result;
+      return `${entry.target}: ${result?.text ?? "(no answer)"}${result ? `\n[${formatUsage(result)}]` : ""}`;
+    })
+    .join("\n\n");
+}
+
+function formatCompact(result: CompactResult): string {
+  return `Compacted ${result.target}: generation ${result.oldGeneration} -> ${result.newGeneration}.\n${result.oldFile} -> ${result.newFile}`;
+}
+
+function formatList(entries: EmployeeListEntry[], includeInactive: boolean): string {
+  const visible = entries.filter((entry) => includeInactive || entry.employee?.metadata.active !== false);
+  if (visible.length === 0) return "(no employees)";
+  return visible
+    .map((entry) => {
+      if (!entry.employee) return `${entry.name}: ERROR: ${entry.error ?? "unreadable"}`;
+      const metadata = entry.employee.metadata;
+      return `${metadata.name}: ${metadata.active ? "active" : "inactive"}; generation ${metadata.generation.current}; ${metadata.description || "(no description)"}`;
+    })
+    .join("\n");
+}
+
+function formatHistory(entries: GenerationInspection[]): string {
+  return entries
+    .map((entry) => {
+      const record = entry.record;
+      return `gen-${String(record.index).padStart(4, "0")}: ${record.status}; ${entry.exists ? "present" : "missing"}; ${entry.valid ? "valid" : "invalid"}; entries=${entry.entryCount}; compactions=${entry.compactionCount}${entry.error ? `; ${entry.error}` : ""}`;
+    })
+    .join("\n");
+}
+
+function formatShow(details: ReturnType<typeof getEmployeeDetails>): Record<string, unknown> {
+  const employee = details.employee;
+  return {
+    name: employee.metadata.name,
+    description: employee.metadata.description,
+    active: employee.metadata.active,
+    generation: employee.metadata.generation.current,
+    currentFile: employee.metadata.generation.currentFile,
+    permissions: employee.metadata.permissions,
+    tools: details.allowlist.tools,
+    resources: details.resources,
+    generationCount: details.generationCount,
+  };
+}
+
+function isNoopCompactionMessage(message: string): boolean {
+  return /Nothing to compact|Already compacted/i.test(message);
+}
+
+function isAbortedCompactionMessage(message: string): boolean {
+  return /\baborted?\b|\bcancelled?\b/i.test(message);
+}
+
+function managedHandoff(): boolean {
+  return typeof process.env.RTEAM_HANDOFF_PATH === "string" && process.env.RTEAM_HANDOFF_PATH.length > 0;
+}
+
+function requestPath(identity: RteamAgentIdentity): string {
+  return compactRequestPath(identity.employeeDir);
+}
+
+export function createRteamAgentExtension(
+  identity: RteamAgentIdentity,
+  options: RteamAgentOptions = {},
+): (pi: RteamPiApi) => void {
+  for (const field of ["employee", "workspaceRoot", "companyDir", "employeeDir"] as const) {
+    if (typeof identity[field] !== "string" || identity[field].length === 0) {
+      throw new Error(`rteam-agent identity.${field} must be a non-empty string`);
+    }
+  }
+  const operations: RteamAgentOperations = { ...DEFAULT_OPERATIONS, ...options.operations };
+  const now = options.now ?? (() => new Date());
+  let pendingSelfCompact = false;
+  let compactInFlight = false;
+  let api: RteamPiApi | undefined;
+
+  function appendRequest(mode: "rpc" | "tui", requestId: string): void {
+    try {
+      api?.appendEntry("rteam-compact-request", {
+        requestId,
+        mode,
+        requestedAt: now().toISOString(),
+      });
+    } catch {
+      // Custom entries are diagnostic only; the state/file is authoritative.
+    }
+  }
+
+  function writeHandoffResult(
+    ctx: RteamToolContext,
+    record: { ok: true; reason: string; compactionId?: string } | { ok: false; error: string },
+  ): void {
+    if (!managedHandoff()) {
+      ctx.ui.notify(
+        record.ok ? "rteam: compaction completed; continuing in this session." : `rteam: compaction failed: ${record.error}`,
+        record.ok ? "info" : "error",
+      );
+      return;
+    }
+    try {
+      writeHandoff(identity.employeeDir, {
+        ...record,
+        at: now().toISOString(),
+      });
+    } catch (error) {
+      ctx.ui.notify(`rteam: could not write compaction handoff: ${asErrorMessage(error)}`, "error");
+      return;
+    }
+    ctx.shutdown();
+  }
+
+  function triggerSelfCompaction(ctx: RteamToolContext): void {
+    if (!pendingSelfCompact || compactInFlight) return;
+    if (ctx.mode !== "tui") return;
+    pendingSelfCompact = false;
+    compactInFlight = true;
+    try {
+      ctx.compact({
+        customInstructions:
+          "Summarize this session so the next rteam generation can continue safely. Preserve the current task, decisions, changed files, verification results, and remaining work.",
+        onError: (error) => {
+          if (!compactInFlight) return;
+          compactInFlight = false;
+          const message = asErrorMessage(error);
+          if (isNoopCompactionMessage(message)) {
+            ctx.ui.notify("rteam: nothing to compact in this session.", "info");
+            return;
+          }
+          if (isAbortedCompactionMessage(message)) {
+            ctx.ui.notify("rteam: compaction was aborted; continuing.", "warning");
+            return;
+          }
+          writeHandoffResult(ctx, { ok: false, error: message });
+        },
+      });
+    } catch (error) {
+      compactInFlight = false;
+      writeHandoffResult(ctx, { ok: false, error: asErrorMessage(error) });
+    }
+  }
+
+  async function scheduleSelfCompact(
+    caller: LoadedEmployee,
+    ctx: RteamToolContext,
+  ): Promise<{ text: string; details: Record<string, unknown> }> {
+    assertPermission(caller, "compactSelf");
+    if (ctx.mode === "json" || ctx.mode === "print") {
+      throw new RteamError(
+        "PERMISSION_DENIED",
+        "compact_self is only available in TUI or RPC mode; run the employee through rteam",
+      );
+    }
+    if (ctx.mode === "tui") {
+      if (compactInFlight) {
+        throw new RteamError("INVALID_INPUT", "A self-compaction is already in progress");
+      }
+      if (!pendingSelfCompact) {
+        pendingSelfCompact = true;
+        appendRequest("tui", `self-${Date.now().toString(36)}`);
+      }
+      return {
+        text: "Compaction is scheduled at the next safe point. This session will continue after the rteam wrapper performs the generation handoff.",
+        details: {
+          action: "compact",
+          ok: true,
+          caller: identity.employee,
+          scheduled: true,
+          target: "self",
+          mode: "tui",
+        },
+      };
+    }
+
+    // RPC: do not call ctx.compact() from the tool or from turn_end. The
+    // delegate supervisor consumes this request at the task boundary, runs
+    // RPC compact, and creates the new generation without aborting the task.
+    if (compactInFlight) {
+      throw new RteamError("INVALID_INPUT", "A self-compaction is already in progress");
+    }
+    const request = createCompactRequest(caller.metadata, "rpc", now());
+    const path = requestPath(identity);
+    writeCompactRequest(identity.employeeDir, request);
+    appendRequest("rpc", `${request.employee}-${request.requestedAt}`);
+    return {
+      text: `Compaction is queued for the task boundary (${path}). The rteam delegate supervisor will compact and create the next generation after this task settles.`,
+      details: {
+        action: "compact",
+        ok: true,
+        caller: identity.employee,
+        scheduled: true,
+        target: "self",
+        mode: "rpc",
+        requestPath: path,
+      },
+    };
+  }
+
+  async function executeAction(
+    params: Record<string, unknown>,
+    ctx: RteamToolContext,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; details: Record<string, unknown> }> {
+    const rawAction = stringParam(params, "action");
+    if (!rawAction) throw new RteamError("INVALID_INPUT", "action is required");
+    const action = rawAction === "compact_self" ? "compact" : rawAction;
+    if (!(ACTIONS as readonly string[]).includes(action)) {
+      throw new RteamError("INVALID_INPUT", `Unknown rteam action "${rawAction}"`);
+    }
+
+    const caller = operations.loadEmployee(identity.workspaceRoot, identity.employee);
+    requireActive(caller);
+
+    if (action === "list") {
+      const includeInactive = booleanParam(params, "includeInactive") === true;
+      const entries = operations.listEmployees(identity.workspaceRoot);
+      return {
+        text: formatList(entries, includeInactive),
+        details: { action, ok: true, caller: identity.employee, result: entries, includeInactive },
+      };
+    }
+
+    if (action === "show") {
+      const target = oneTargetOf(params, identity.employee);
+      const details = operations.getEmployeeDetails(identity.workspaceRoot, target);
+      return {
+        text: JSON.stringify(formatShow(details), null, 2),
+        details: { action, ok: true, caller: identity.employee, result: formatShow(details) },
+      };
+    }
+
+    if (action === "history") {
+      const target = oneTargetOf(params, identity.employee);
+      const entries = operations.getEmployeeHistory(identity.workspaceRoot, target);
+      return {
+        text: formatHistory(entries),
+        details: { action, ok: true, caller: identity.employee, target, result: entries },
+      };
+    }
+
+    if (action === "delegate") {
+      assertPermission(caller, "delegate");
+      const targets = targetsOf(params);
+      if (targets.includes(identity.employee)) {
+        throw new RteamError("INVALID_INPUT", "An employee cannot delegate to itself");
+      }
+      const task = stringParam(params, "task");
+      if (!task || task.trim().length === 0) {
+        throw new RteamError("INVALID_INPUT", "task is required for delegate");
+      }
+      const expectedOutput = stringParam(params, "expectedOutput");
+      const results: DelegateResult[] = [];
+      for (const target of targets) {
+        results.push(
+          await operations.delegateEmployee(
+            identity.workspaceRoot,
+            target,
+            {
+              task,
+              from: identity.employee,
+              ...(expectedOutput === undefined ? {} : { expectedOutput }),
+            },
+            runnerOptions(params, signal),
+          ),
+        );
+      }
+      return {
+        text: results.map(formatDelegate).join("\n\n"),
+        details: { action, ok: true, caller: identity.employee, result: results },
+      };
+    }
+
+    if (action === "consult") {
+      assertPermission(caller, "consult");
+      const targets = targetsOf(params);
+      const question = stringParam(params, "question");
+      if (!question || question.trim().length === 0) {
+        throw new RteamError("INVALID_INPUT", "question is required for consult");
+      }
+      const concurrency = numberParam(params, "concurrency");
+      if (concurrency !== undefined && (!Number.isSafeInteger(concurrency) || concurrency < 1)) {
+        throw new RteamError("INVALID_INPUT", "concurrency must be a positive integer");
+      }
+      const results = await operations.consultMany(
+        identity.workspaceRoot,
+        targets,
+        { question, from: identity.employee },
+        {
+          ...runnerOptions(params, signal),
+          ...(concurrency === undefined ? {} : { concurrency }),
+        },
+      );
+      return {
+        text: formatConsult(results),
+        details: { action, ok: true, caller: identity.employee, result: results },
+      };
+    }
+
+    if (action === "compact") {
+      const target = oneTargetOf(params, "self");
+      if (target === "self" || target === identity.employee) {
+        const scheduled = await scheduleSelfCompact(caller, ctx);
+        return scheduled;
+      }
+      assertPermission(caller, "compactOthers");
+      const result = await operations.compactEmployee(
+        identity.workspaceRoot,
+        target,
+        runnerOptions(params, signal),
+      );
+      return {
+        text: formatCompact(result),
+        details: { action, ok: true, caller: identity.employee, target, result },
+      };
+    }
+
+    if (action === "recruit") {
+      assertPermission(caller, "manage");
+      const target = oneTargetOf(params, "");
+      if (!target) throw new RteamError("INVALID_INPUT", "target is required for recruit");
+      const description = stringParam(params, "description");
+      const agentsMd = stringParam(params, "agentsMd");
+      const permissions = permissionsParam(params);
+      const tools = toolsParam(params);
+      const modelSpec = stringParam(params, "model");
+      const model = modelSpec === undefined ? undefined : parseModelSpec(modelSpec);
+      const result = operations.recruitEmployee(
+        {
+          name: target,
+          ...(description === undefined ? {} : { description }),
+          ...(permissions === undefined ? {} : { permissions }),
+          ...(tools === undefined ? {} : { tools }),
+          ...(agentsMd === undefined ? {} : { agentsMd }),
+          ...(model === undefined ? {} : { model }),
+        },
+        { workspaceRoot: identity.workspaceRoot },
+      );
+      return {
+        text: `Recruited ${target}.\nSession: ${result.sessionFile}`,
+        details: {
+          action,
+          ok: true,
+          caller: identity.employee,
+          target,
+          result: {
+            sessionFile: result.sessionFile,
+            warnings: result.warnings,
+            resources: result.resources,
+          },
+        },
+      };
+    }
+
+    if (action === "update") {
+      assertPermission(caller, "manage");
+      const target = oneTargetOf(params, identity.employee);
+      const description = stringParam(params, "description");
+      const agentsMd = stringParam(params, "agentsMd");
+      const permissions = permissionsParam(params);
+      const tools = toolsParam(params);
+      const modelSpec = stringParam(params, "model");
+      const model = modelSpec === undefined ? undefined : parseModelSpec(modelSpec);
+      const settings = params.settings;
+      if (settings !== undefined && (typeof settings !== "object" || settings === null || Array.isArray(settings))) {
+        throw new RteamError("INVALID_INPUT", "settings must be an object");
+      }
+      const result = operations.updateEmployee(identity.workspaceRoot, target, {
+        ...(description === undefined ? {} : { description }),
+        ...(permissions === undefined ? {} : { permissions }),
+        ...(tools === undefined ? {} : { tools }),
+        ...(agentsMd === undefined ? {} : { agentsMd }),
+        ...(model === undefined ? {} : { model }),
+        ...(settings === undefined ? {} : { settings: settings as Record<string, unknown> }),
+      });
+      return {
+        text: [
+          `Updated ${target}.`,
+          `Changed: ${result.changed.length > 0 ? result.changed.join(", ") : "(no changes)"}`,
+          ...result.cacheInvalidation.map((entry) => `Cache: ${entry}`),
+          ...result.warnings.map((entry) => `Warning: ${entry.message}`),
+        ].join("\n"),
+        details: {
+          action,
+          ok: true,
+          caller: identity.employee,
+          target,
+          result: {
+            changed: result.changed,
+            cacheInvalidation: result.cacheInvalidation,
+            warnings: result.warnings,
+          },
+        },
+      };
+    }
+
+    assertPermission(caller, "manage");
+    const target = oneTargetOf(params, identity.employee);
+    const purge = booleanParam(params, "purge") === true;
+    const confirmPurge = booleanParam(params, "confirmPurge") === true;
+    const result = operations.fireEmployee(identity.workspaceRoot, target, {
+      purge,
+      confirmPurge,
+    });
+    return {
+      text: result.purged ? `Purged ${target}.` : `Fired ${target} (inactive, sessions preserved).`,
+      details: { action, ok: true, caller: identity.employee, target, result },
+    };
+  }
+
+  return (pi: RteamPiApi): void => {
+    api = pi;
+
+    pi.on("tool_call", async (event: any, ctx: any) => {
+      return checkProtectedToolCall(event.toolName, event.input, {
+        workspaceRoot: identity.workspaceRoot,
+        companyDir: identity.companyDir,
+        cwd: typeof ctx.cwd === "string" ? ctx.cwd : identity.workspaceRoot,
+      });
+    });
+
+    pi.on("turn_end", async (_event: any, ctx: any) => {
+      triggerSelfCompaction(ctx as RteamToolContext);
+    });
+
+    pi.on("agent_settled", async (_event: any, ctx: any) => {
+      triggerSelfCompaction(ctx as RteamToolContext);
+    });
+
+    pi.on("session_compact", async (event: any, ctx: any) => {
+      if (!compactInFlight) return;
+      compactInFlight = false;
+      const compactionId =
+        typeof event?.compactionEntry?.id === "string" ? event.compactionEntry.id : undefined;
+      writeHandoffResult(ctx as RteamToolContext, {
+        ok: true,
+        reason: "compact",
+        ...(compactionId === undefined ? {} : { compactionId }),
+      });
+    });
+
+    pi.on("session_compact_failed", async (event: any, ctx: any) => {
+      if (!compactInFlight) return;
+      compactInFlight = false;
+      const message =
+        typeof event?.errorMessage === "string" && event.errorMessage.length > 0
+          ? event.errorMessage
+          : "compaction was aborted";
+      if (event?.aborted === true || isAbortedCompactionMessage(message)) {
+        (ctx as RteamToolContext).ui.notify("rteam: compaction was aborted; continuing.", "warning");
+        return;
+      }
+      if (isNoopCompactionMessage(message)) {
+        (ctx as RteamToolContext).ui.notify("rteam: nothing to compact in this session.", "info");
+        return;
+      }
+      writeHandoffResult(ctx as RteamToolContext, { ok: false, error: message });
+    });
+
+    pi.on("session_shutdown", async () => {
+      pendingSelfCompact = false;
+      compactInFlight = false;
+    });
+
+    pi.registerTool({
+      name: RTEAM_TOOL_NAME,
+      label: "rteam",
+      description:
+        "Collaborate inside the rteam company. Actions: list, show, history, delegate, consult, compact, recruit, update, fire. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
+      promptSnippet:
+        "Use rteam to list employees, delegate work, consult teammates, compact sessions, or manage the company when allowed.",
+      promptGuidelines: [
+        "Use rteam action=list/show/history to inspect the company before delegating or consulting.",
+        "Use rteam action=delegate with target and task to hand work to another employee; results are returned synchronously.",
+        "Use rteam action=consult with target and question for a one-shot answer that does not write to the target session.",
+        "Use rteam action=compact with target=\"self\" to request self-compaction; in RPC tasks it runs at the task boundary.",
+        "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
+      ],
+      parameters: RTEAM_TOOL_SCHEMA,
+      executionMode: "sequential",
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const action = typeof params.action === "string" ? params.action : "unknown";
+        try {
+          const result = await executeAction(params, ctx, signal);
+          return {
+            content: [{ type: "text", text: result.text }],
+            details: result.details,
+          };
+        } catch (error) {
+          const code = isRteamError(error) ? error.code : "TASK_FAILED";
+          const message = asErrorMessage(error);
+          return {
+            content: [{ type: "text", text: `rteam ${action} failed [${code}]: ${message}` }],
+            details: {
+              action,
+              ok: false,
+              caller: identity.employee,
+              error: message,
+              code,
+            },
+            isError: true,
+          };
+        }
+      },
+    });
+  };
+}
+
+export default createRteamAgentExtension;

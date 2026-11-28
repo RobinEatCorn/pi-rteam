@@ -4,6 +4,8 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   assertNotProtectedPath,
+  checkProtectedBash,
+  checkProtectedToolCall,
   checkProtectedWrite,
   isProtectedCompanyPath,
   realResolve,
@@ -33,6 +35,14 @@ test("blocks direct, relative, and dot-dot writes into .rteam", () => {
       checkProtectedWrite("bash", { command: "echo hi > .rteam/evil" }, { workspaceRoot: workspace.root }),
       undefined,
     );
+    assert.equal(
+      checkProtectedToolCall("edit", { file_path: ".rteam/employee.json" }, { workspaceRoot: workspace.root })?.block,
+      true,
+    );
+    assert.equal(
+      checkProtectedWrite("write", { path: "@.rteam/evil.txt" }, { workspaceRoot: workspace.root })?.block,
+      true,
+    );
   } finally {
     workspace.cleanup();
   }
@@ -50,6 +60,31 @@ test("blocks a symlink alias to .rteam via realpath", () => {
       checkProtectedWrite("write", { path: "company-link/evil.txt" }, { workspaceRoot: workspace.root })?.block,
       true,
     );
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("best-effort bash guard blocks obvious .rteam writes but allows reads", () => {
+  const workspace = makeWorkspace();
+  try {
+    for (const command of [
+      "echo pwned > .rteam/evil.txt",
+      "echo pwned >> .rteam/evil.txt",
+      "rm -rf .rteam/employees",
+      "cp notes.txt .rteam/employees/alice/notes.txt",
+      "tee .rteam/evil.txt < notes.txt",
+    ]) {
+      assert.equal(checkProtectedBash({ command })?.block, true, command);
+    }
+    for (const command of [
+      "cat .rteam/company.json",
+      "grep -R alice .rteam/employees",
+      "ls -la .rteam",
+      "node -e \"console.log('.rteam')\"",
+    ]) {
+      assert.equal(checkProtectedBash({ command }), undefined, command);
+    }
   } finally {
     workspace.cleanup();
   }

@@ -1,0 +1,381 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  createRteamAgentExtension,
+  type RteamPiApi,
+  type RteamToolContext,
+  type RteamToolDefinition,
+} from "../src/agent-extension.js";
+import { agentExtensionIdentity } from "../src/scaffold.js";
+import { updateEmployee } from "../src/operations.js";
+import { readCompactRequest } from "../src/compact-request.js";
+import { handoffPath } from "../src/handoff.js";
+import type { ConsultManyResult, CompactResult, DelegateResult } from "../src/runtime.js";
+import { makeWorkspace, recruitTestEmployee } from "./helpers.js";
+
+interface Harness {
+  tool: RteamToolDefinition;
+  handlers: Map<string, Array<(event: any, ctx: any) => unknown>>;
+  api: RteamPiApi;
+  calls: {
+    delegate: Array<{ target: string; input: unknown; options: unknown }>;
+    consult: Array<{ targets: string[]; input: unknown; options: unknown }>;
+    compact: Array<{ target: string; options: unknown }>;
+  };
+}
+
+function makeHarness(workspaceRoot: string, name: string): Harness {
+  const identity = agentExtensionIdentity(workspaceRoot, name);
+  const calls: Harness["calls"] = { delegate: [], consult: [], compact: [] };
+  const toolRef: { value?: RteamToolDefinition } = {};
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const api: RteamPiApi = {
+    registerTool(definition) {
+      toolRef.value = definition;
+    },
+    on(event, handler) {
+      const list = handlers.get(event) ?? [];
+      list.push(handler);
+      handlers.set(event, list);
+      return () => undefined;
+    },
+    appendEntry() {
+      return "entry-id";
+    },
+  };
+  const factory = createRteamAgentExtension(identity, {
+    operations: {
+      delegateEmployee: (async (_workspace: string, target: string, input: unknown, options: unknown) => {
+        calls.delegate.push({ target, input, options });
+        return {
+          target,
+          from: "alice",
+          text: `delegated:${target}`,
+          usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.001 },
+          aborted: false,
+          sessionFile: join(identity.employeeDir, "sessions", "gen-0001.jsonl"),
+          generation: 1,
+          compactions: 0,
+          elapsedMs: 1,
+          uiWarnings: [],
+        } satisfies DelegateResult;
+      }) as never,
+      consultMany: (async (_workspace: string, targets: string[], input: unknown, options: unknown) => {
+        calls.consult.push({ targets, input, options });
+        return targets.map((target) => ({
+          target,
+          result: {
+            target,
+            from: "alice",
+            text: `consulted:${target}`,
+            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: 0 },
+            aborted: false,
+            elapsedMs: 1,
+            uiWarnings: [],
+          },
+        })) satisfies ConsultManyResult[];
+      }) as never,
+      compactEmployee: (async (_workspace: string, target: string, options: unknown) => {
+        calls.compact.push({ target, options });
+        return {
+          target,
+          oldGeneration: 1,
+          newGeneration: 2,
+          oldFile: "sessions/gen-0001.jsonl",
+          newFile: "sessions/gen-0002.jsonl",
+          compaction: { summary: "s", firstKeptEntryId: "x", tokensBefore: 1 },
+          built: { record: {} },
+          elapsedMs: 1,
+        } as CompactResult;
+      }) as never,
+    },
+  });
+  factory(api);
+  assert.ok(toolRef.value);
+  return { tool: toolRef.value, handlers, api, calls };
+}
+
+function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
+  const compactions: unknown[] = [];
+  const notifications: string[] = [];
+  let shutdowns = 0;
+  const context: RteamToolContext = {
+    mode,
+    cwd,
+    ui: {
+      notify(message) {
+        notifications.push(message);
+      },
+    },
+    compact(options) {
+      compactions.push(options);
+    },
+    shutdown() {
+      shutdowns += 1;
+    },
+  };
+  return {
+    context,
+    compactions,
+    notifications,
+    get shutdowns() {
+      return shutdowns;
+    },
+  };
+}
+
+async function invoke(
+  harness: Harness,
+  params: Record<string, unknown>,
+  ctx: RteamToolContext,
+) {
+  return harness.tool.execute("call-1", params, undefined, undefined, ctx);
+}
+
+async function fire(harness: Harness, event: string, payload: unknown, ctx: RteamToolContext) {
+  let result: unknown;
+  for (const handler of harness.handlers.get(event) ?? []) result = await handler(payload, ctx);
+  return result;
+}
+
+test("rteam tool lists employees and blocks protected write/edit/bash calls", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const listed = await invoke(harness, { action: "list" }, fake.context);
+    assert.equal(listed.isError, undefined);
+    assert.match(listed.content[0]?.text ?? "", /alice: active/);
+
+    const writeBlocked = await fire(
+      harness,
+      "tool_call",
+      { toolName: "write", input: { path: ".rteam/evil.txt" } },
+      fake.context,
+    );
+    assert.equal((writeBlocked as { block?: boolean } | undefined)?.block, true);
+
+    const editBlocked = await fire(
+      harness,
+      "tool_call",
+      { toolName: "edit", input: { file_path: join(workspace.root, ".rteam", "x") } },
+      fake.context,
+    );
+    assert.equal((editBlocked as { block?: boolean } | undefined)?.block, true);
+
+    const bashBlocked = await fire(
+      harness,
+      "tool_call",
+      { toolName: "bash", input: { command: "echo pwned > .rteam/evil.txt" } },
+      fake.context,
+    );
+    assert.equal((bashBlocked as { block?: boolean } | undefined)?.block, true);
+
+    const bashRead = await fire(
+      harness,
+      "tool_call",
+      { toolName: "bash", input: { command: "cat .rteam/company.json" } },
+      fake.context,
+    );
+    assert.equal(bashRead, undefined);
+
+    const outside = await fire(
+      harness,
+      "tool_call",
+      { toolName: "write", input: { path: "notes.txt" } },
+      fake.context,
+    );
+    assert.equal(outside, undefined);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("permissions gate delegate, consult, compact_other, and manage actions", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    updateEmployee(workspace.root, "alice", {
+      permissions: { delegate: false, consult: false, compactOthers: false, manage: false },
+    });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc");
+
+    for (const params of [
+      { action: "delegate", target: "bob", task: "x" },
+      { action: "consult", target: "bob", question: "x" },
+      { action: "compact", target: "bob" },
+      { action: "recruit", target: "carol" },
+    ]) {
+      const result = await invoke(harness, params, fake.context);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0]?.text ?? "", /PERMISSION_DENIED/);
+    }
+
+    updateEmployee(workspace.root, "alice", {
+      permissions: { delegate: true, consult: true, compactOthers: true, manage: true },
+    });
+    const delegated = await invoke(
+      harness,
+      { action: "delegate", target: "bob", task: "do work", expectedOutput: "report" },
+      fake.context,
+    );
+    assert.equal(delegated.isError, undefined);
+    assert.match(delegated.content[0]?.text ?? "", /delegated:bob/);
+    assert.equal(harness.calls.delegate[0]?.target, "bob");
+
+    const consulted = await invoke(
+      harness,
+      { action: "consult", target: ["bob"], question: "what?" },
+      fake.context,
+    );
+    assert.equal(consulted.isError, undefined);
+    assert.match(consulted.content[0]?.text ?? "", /consulted:bob/);
+
+    const compacted = await invoke(harness, { action: "compact", target: "bob" }, fake.context);
+    assert.equal(compacted.isError, undefined);
+    assert.match(compacted.content[0]?.text ?? "", /generation 1 -> 2/);
+    assert.equal(harness.calls.compact[0]?.target, "bob");
+
+    const selfDelegate = await invoke(
+      harness,
+      { action: "delegate", target: "alice", task: "x" },
+      fake.context,
+    );
+    assert.equal(selfDelegate.isError, true);
+    assert.match(selfDelegate.content[0]?.text ?? "", /cannot delegate to itself/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("manage actions recruit, update, show, history, and fire through the tool", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_GLOBAL_AGENT_DIR;
+  try {
+    recruitTestEmployee(workspace, "alice");
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    process.env.RTEAM_GLOBAL_AGENT_DIR = workspace.globalAgentDir;
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const recruited = await invoke(
+      harness,
+      { action: "recruit", target: "carol", description: "managed employee" },
+      fake.context,
+    );
+    assert.equal(recruited.isError, undefined, recruited.content[0]?.text);
+    assert.match(recruited.content[0]?.text ?? "", /Recruited carol/);
+
+    const updated = await invoke(
+      harness,
+      { action: "update", target: "carol", description: "updated by alice" },
+      fake.context,
+    );
+    assert.equal(updated.isError, undefined, updated.content[0]?.text);
+    assert.match(updated.content[0]?.text ?? "", /Updated carol/);
+
+    const shown = await invoke(harness, { action: "show", target: "carol" }, fake.context);
+    assert.equal(shown.isError, undefined);
+    assert.match(shown.content[0]?.text ?? "", /updated by alice/);
+
+    const history = await invoke(harness, { action: "history", target: "carol" }, fake.context);
+    assert.equal(history.isError, undefined);
+    assert.match(history.content[0]?.text ?? "", /gen-0001/);
+
+    const fired = await invoke(harness, { action: "fire", target: "carol" }, fake.context);
+    assert.equal(fired.isError, undefined);
+    assert.match(fired.content[0]?.text ?? "", /Fired carol/);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_GLOBAL_AGENT_DIR;
+    else process.env.RTEAM_GLOBAL_AGENT_DIR = previous;
+    workspace.cleanup();
+  }
+});
+
+test("compact_self in TUI runs at turn_end and writes a managed handoff", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_HANDOFF_PATH;
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const handoff = handoffPath(recruited.employee.employeeDir);
+    process.env.RTEAM_HANDOFF_PATH = handoff;
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("tui");
+
+    const scheduled = await invoke(harness, { action: "compact", target: "self" }, fake.context);
+    assert.equal(scheduled.isError, undefined);
+    assert.match(scheduled.content[0]?.text ?? "", /next safe point/);
+    assert.equal(fake.compactions.length, 0);
+
+    await fire(harness, "turn_end", {}, fake.context);
+    assert.equal(fake.compactions.length, 1);
+
+    await fire(
+      harness,
+      "session_compact",
+      { compactionEntry: { id: "compact-1" }, reason: "manual" },
+      fake.context,
+    );
+    assert.equal(fake.shutdowns, 1);
+    assert.equal(existsSync(handoff), true);
+    const record = JSON.parse(readFileSync(handoff, "utf8")) as Record<string, unknown>;
+    assert.equal(record.ok, true);
+    assert.equal(record.compactionId, "compact-1");
+
+    await fire(
+      harness,
+      "session_compact",
+      { compactionEntry: { id: "compact-2" }, reason: "manual" },
+      fake.context,
+    );
+    assert.equal(fake.shutdowns, 1);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_HANDOFF_PATH;
+    else process.env.RTEAM_HANDOFF_PATH = previous;
+    workspace.cleanup();
+  }
+});
+
+test("compact_self in RPC writes a request and does not call ctx.compact", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc");
+
+    const scheduled = await invoke(harness, { action: "compact_self" }, fake.context);
+    assert.equal(scheduled.isError, undefined);
+    assert.match(scheduled.content[0]?.text ?? "", /task boundary/);
+    assert.equal(fake.compactions.length, 0);
+
+    const request = readCompactRequest(recruited.employee.employeeDir);
+    assert.equal(request?.employee, "alice");
+    assert.equal(request?.mode, "rpc");
+
+    await fire(harness, "turn_end", {}, fake.context);
+    await fire(harness, "agent_settled", { aborted: false }, fake.context);
+    assert.equal(fake.compactions.length, 0);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("compact_self rejects JSON/print modes instead of silently downgrading", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("json");
+    const result = await invoke(harness, { action: "compact", target: "self" }, fake.context);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0]?.text ?? "", /only available in TUI or RPC/);
+  } finally {
+    workspace.cleanup();
+  }
+});

@@ -16,7 +16,7 @@ import {
 import { loadEmployee, employeePaths, validateEmployeeMetadata } from "./employee.js";
 import { mergePermissions } from "./permissions.js";
 import { computeToolAllowlist, mergeToolConfig } from "./tools.js";
-import { installSkillFromDir, removeSkillFromEmployee } from "./scaffold.js";
+import { agentExtensionIdentity, ensureRteamAgentExtension, installSkillFromDir, removeSkillFromEmployee } from "./scaffold.js";
 
 export interface UpdateEmployeeOptions {
   now?: Date;
@@ -181,6 +181,15 @@ export function updateEmployee(
   }
 
   try {
+    const extension = ensureRteamAgentExtension(agentExtensionIdentity(workspaceRoot, name));
+    if (extension.written) changed.push("agent-extension");
+    if (extension.skippedCustom) {
+      warnings.push({
+        severity: "warning",
+        code: "agent-extension-custom",
+        message: `${extension.path} is custom; rteam left it untouched`,
+      });
+    }
     for (const skill of removeSkills) removeSkillFromEmployee(paths.employeeDir, skill);
     for (const skill of installSkills) {
       installSkillFromDir(paths.employeeDir, skill.sourceDir, skill.name);

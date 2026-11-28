@@ -31,7 +31,8 @@ export type RteamErrorCode =
   | "TASK_FAILED"
   | "TASK_ABORTED"
   | "TASK_TIMEOUT"
-  | "HANDOFF_INVALID";
+  | "HANDOFF_INVALID"
+  | "COMPACT_REQUEST_INVALID";
 
 export class RteamError extends Error {
   readonly code: RteamErrorCode;

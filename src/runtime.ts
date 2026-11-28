@@ -8,6 +8,8 @@ import {
 } from "./types.js";
 import { RteamError, asErrorMessage } from "./errors.js";
 import { loadEmployee } from "./employee.js";
+import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
+import { readCompactRequest, removeCompactRequest } from "./compact-request.js";
 import { getLockStatus, createEmployeeLock } from "./lock.js";
 import { buildAndCommitGeneration, type BuiltGeneration } from "./generation-builder.js";
 import {
@@ -45,6 +47,10 @@ export interface DelegateResult {
   sessionFile: string;
   generation: number;
   compactions: number;
+  /** True when a compact_self request was consumed at the task boundary. */
+  compactSelf?: boolean;
+  /** Present when a compact_self request was consumed but failed. */
+  compactError?: string;
   elapsedMs: number;
   uiWarnings: string[];
 }
@@ -137,7 +143,16 @@ function rpcOptions(
   employee: LoadedEmployee,
   tools: string[],
   options: TaskRunnerOptions,
+  ensureExtension = true,
 ) {
+  if (ensureExtension) {
+    const extension = ensureRteamAgentExtension(
+      agentExtensionIdentity(employee.workspaceRoot, employee.metadata.name),
+    );
+    if (extension.skippedCustom) {
+      process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
+    }
+  }
   return {
     workspaceRoot: employee.workspaceRoot,
     companyDir: employee.companyDir,
@@ -221,6 +236,12 @@ export async function delegateEmployee(
     // Reload after acquiring the lock: the employee may have been updated while queued.
     const employee = loadEmployee(workspaceRoot, targetName);
     assertActive(employee);
+    try {
+      // A request left by a crashed prior run must not be applied to this task.
+      removeCompactRequest(employee.employeeDir);
+    } catch {
+      // Invalid stale requests are ignored here; a fresh tool call will rewrite it.
+    }
     const tools = allowlistFor(employee);
     const started = Date.now();
     rpc = new RpcProcess(rpcOptions(employee, tools, options));
@@ -230,6 +251,47 @@ export async function delegateEmployee(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
     const text = assertRunSucceeded(targetName, run);
+
+    let sessionFile = employee.currentGenerationPath;
+    let generation = employee.metadata.generation.current;
+    let compactions = run.compactions.length;
+    let compactSelf = false;
+    let compactError: string | undefined;
+    let request: ReturnType<typeof readCompactRequest>;
+    try {
+      request = readCompactRequest(employee.employeeDir);
+    } catch (error) {
+      compactError = asErrorMessage(error);
+      removeCompactRequest(employee.employeeDir);
+      request = undefined;
+    }
+    if (request) {
+      try {
+        await rpc.compact({
+          timeoutMs: options.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS,
+        });
+        await rpc.close();
+        const oldGeneration = employee.metadata.generation.current;
+        const committed = buildAndCommitGeneration({
+          workspaceRoot,
+          employeeName: targetName,
+          newIndex: oldGeneration + 1,
+        });
+        sessionFile = committed.built.absolutePath;
+        generation = committed.employee.metadata.generation.current;
+        compactions += 1;
+        compactSelf = true;
+      } catch (error) {
+        const message = asErrorMessage(error);
+        // A tiny or already-compacted session is a benign no-op, not a task failure.
+        if (!/Nothing to compact|Already compacted/i.test(message)) {
+          compactError = message;
+        }
+      } finally {
+        removeCompactRequest(employee.employeeDir);
+      }
+    }
+
     return {
       target: targetName,
       from,
@@ -237,9 +299,11 @@ export async function delegateEmployee(
       usage: run.usage,
       ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
       aborted: run.aborted,
-      sessionFile: employee.currentGenerationPath,
-      generation: employee.metadata.generation.current,
-      compactions: run.compactions.length,
+      sessionFile,
+      generation,
+      compactions,
+      ...(compactSelf ? { compactSelf } : {}),
+      ...(compactError === undefined ? {} : { compactError }),
       elapsedMs: Date.now() - started,
       uiWarnings: [...rpc.uiWarnings],
     };
@@ -400,7 +464,7 @@ export async function getEmployeeStatus(
   let error: string | undefined;
   try {
     const tools = allowlistFor(employee);
-    rpc = new RpcProcess(rpcOptions(employee, tools, options));
+    rpc = new RpcProcess(rpcOptions(employee, tools, options, false));
     const [stateResult, statsResult] = await Promise.all([
       rpc.getState(),
       rpc.getSessionStats(),

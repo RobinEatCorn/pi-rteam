@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   EMPLOYEE_SCHEMA_VERSION,
   type Diagnostic,
@@ -36,7 +37,7 @@ import { createInitialGeneration } from "./generation.js";
 import { validateEmployeeName, validateSkillName } from "./names.js";
 import { DEFAULT_PERMISSIONS, mergePermissions } from "./permissions.js";
 import { computeToolAllowlist, defaultToolConfig, mergeToolConfig, PI_DEFAULT_TOOL_NAMES as DEFAULT_TOOLS } from "./tools.js";
-import { loadEmployee } from "./employee.js";
+import { employeePaths, loadEmployee } from "./employee.js";
 import { randomBytes } from "node:crypto";
 
 export interface RecruitEmployeeOptions {
@@ -44,6 +45,70 @@ export interface RecruitEmployeeOptions {
   /** Directory containing the global auth.json/models.json. Defaults to ~/.pi/agent. */
   globalAgentDir?: string;
   now?: Date;
+}
+
+
+export const RTEAM_AGENT_EXTENSION_FILE = "rteam-agent.ts";
+const RTEAM_GENERATED_MARKER = "@rteam-generated";
+
+export interface AgentExtensionIdentity {
+  employee: string;
+  workspaceRoot: string;
+  companyDir: string;
+  employeeDir: string;
+}
+
+/**
+ * Resolve the module the generated wrapper imports. In a built package this is
+ * dist/agent-extension.js; when tests or development run the TypeScript source
+ * directly it is src/agent-extension.ts.
+ */
+export function agentExtensionModuleUrl(): string {
+  const source = import.meta.url.endsWith(".ts");
+  const target = source
+    ? fileURLToPath(new URL("./agent-extension.ts", import.meta.url))
+    : fileURLToPath(new URL("./agent-extension.js", import.meta.url));
+  if (existsSync(target)) return pathToFileURL(target).href;
+  const fallback = source
+    ? fileURLToPath(new URL("./agent-extension.js", import.meta.url))
+    : fileURLToPath(new URL("./agent-extension.ts", import.meta.url));
+  return pathToFileURL(fallback).href;
+}
+
+export function renderRteamAgentExtension(identity: AgentExtensionIdentity): string {
+  return `// ${RTEAM_GENERATED_MARKER}: managed by rteam; rteam update may regenerate this file.
+import { createRteamAgentExtension } from ${JSON.stringify(agentExtensionModuleUrl())};
+
+export default createRteamAgentExtension(${JSON.stringify(identity, null, 2)});
+`;
+}
+
+export function ensureRteamAgentExtension(
+  identity: AgentExtensionIdentity,
+): { path: string; written: boolean; skippedCustom: boolean } {
+  const extensionsDir = join(identity.employeeDir, "extensions");
+  ensureDir(extensionsDir);
+  const path = join(extensionsDir, RTEAM_AGENT_EXTENSION_FILE);
+  const desired = renderRteamAgentExtension(identity);
+  if (existsSync(path)) {
+    const current = readFileSync(path, "utf8");
+    if (current === desired) return { path, written: false, skippedCustom: false };
+    if (!current.includes(RTEAM_GENERATED_MARKER)) {
+      return { path, written: false, skippedCustom: true };
+    }
+  }
+  writeFileAtomicSync(path, desired, { overwrite: true, mode: 0o600 });
+  return { path, written: true, skippedCustom: false };
+}
+
+export function agentExtensionIdentity(workspaceRoot: string, name: string): AgentExtensionIdentity {
+  const paths = employeePaths(workspaceRoot, name);
+  return {
+    employee: validateEmployeeName(name),
+    workspaceRoot: paths.workspaceRoot,
+    companyDir: paths.companyDir,
+    employeeDir: paths.employeeDir,
+  };
 }
 
 export function defaultGlobalAgentDir(): string {
@@ -338,6 +403,12 @@ export function recruitEmployee(
     ensureDir(join(employeeDir, "extensions"));
     writePlaceholder(join(employeeDir, "skills", ".gitkeep"));
     writePlaceholder(join(employeeDir, "extensions", ".gitkeep"));
+    ensureRteamAgentExtension({
+      employee: name,
+      workspaceRoot: paths.workspaceRoot,
+      companyDir: paths.companyDir,
+      employeeDir,
+    });
 
     const initial = createInitialGeneration({
       employeeDir,
