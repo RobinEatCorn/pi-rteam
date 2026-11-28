@@ -112,6 +112,9 @@ log({
   envAgentDir: process.env.PI_CODING_AGENT_DIR,
   rteamHandoff: process.env.RTEAM_HANDOFF_PATH,
   applyBehavior: process.env.RTEAM_APPLY_BEHAVIOR,
+  // Delegation-chain plumbing: always recorded so tests can assert what the
+  // child process actually saw (empty string included).
+  delegationChain: process.env.RTEAM_DELEGATION_CHAIN,
   handoff: handoffPath(),
   // Opt-in: echo the session file that pi was told to load, so tests can prove
   // which generation was handed to the model.

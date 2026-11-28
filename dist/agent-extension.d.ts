@@ -1,7 +1,8 @@
 import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee } from "./employee.js";
-import { consultMany, compactEmployee, delegateEmployee } from "./runtime.js";
+import { consultMany, compactEmployee, delegateEmployee, delegateMany } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
+import { fireEmployeeLocked, recruitEmployeeLocked, updateEmployeeLocked } from "./management.js";
 /**
  * The generated employee wrapper supplies these values. The model can never
  * choose the caller identity through tool arguments.
@@ -18,11 +19,15 @@ export interface RteamAgentOperations {
     getEmployeeDetails: typeof getEmployeeDetails;
     getEmployeeHistory: typeof getEmployeeHistory;
     delegateEmployee: typeof delegateEmployee;
+    delegateMany: typeof delegateMany;
     consultMany: typeof consultMany;
     compactEmployee: typeof compactEmployee;
     recruitEmployee: typeof recruitEmployee;
+    recruitEmployeeLocked: typeof recruitEmployeeLocked;
     updateEmployee: typeof updateEmployee;
+    updateEmployeeLocked: typeof updateEmployeeLocked;
     fireEmployee: typeof fireEmployee;
+    fireEmployeeLocked: typeof fireEmployeeLocked;
 }
 export interface RteamAgentOptions {
     operations?: Partial<RteamAgentOperations>;
@@ -79,7 +84,12 @@ export interface RteamToolDefinition {
     promptSnippet: string;
     promptGuidelines: string[];
     parameters: Record<string, unknown>;
-    executionMode: "sequential";
+    /**
+     * Optional pi scheduling hint. rteam omits it so independent `rteam` calls in
+     * one message (or one codemode script) can run in parallel; the employee FIFO
+     * lock keeps same-employee work serialized.
+     */
+    executionMode?: "sequential" | "parallel";
     execute(toolCallId: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: ((update: unknown) => void) | undefined, ctx: RteamToolContext): Promise<{
         content: Array<{
             type: "text";

@@ -1,0 +1,193 @@
+import { companyPaths } from "./company.js";
+import { createCompanyLock, createEmployeeLock } from "./lock.js";
+import type { EmployeeLock, LockHandle } from "./types.js";
+import { loadEmployee } from "./employee.js";
+import { RteamError } from "./errors.js";
+import { fireEmployee, updateEmployee } from "./operations.js";
+import { recruitEmployee } from "./scaffold.js";
+import type {
+  FireEmployeeInput,
+  FireEmployeeResult,
+  RecruitEmployeeInput,
+  RecruitEmployeeResult,
+  UpdateEmployeeInput,
+  UpdateEmployeeResult,
+} from "./types.js";
+
+/**
+ * Company-level mutation (recruit/update/fire) lock policy.
+ *
+ * Management operations stay globally serialized while `delegate` runs in
+ * parallel across employees. A management call that cannot get the locks within
+ * the timeout fails with `LOCK_TIMEOUT` instead of queueing forever behind a
+ * long-running task.
+ */
+export const DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS = 30_000;
+
+export interface ManagementLockOptions {
+  /** Lock wait budget. `undefined` uses {@link DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS}. */
+  lockTimeoutMs?: number;
+  /** Called once after waiting for a while, for user-facing notices. */
+  onWait?: (elapsedMs: number) => void;
+  signal?: AbortSignal;
+}
+
+export interface RecruitOptions extends ManagementLockOptions {
+  workspaceRoot?: string;
+  globalAgentDir?: string;
+  now?: Date;
+}
+
+export interface UpdateOptions extends ManagementLockOptions {
+  now?: Date;
+}
+
+export interface FireOptions extends ManagementLockOptions {
+  now?: Date;
+}
+
+function acquireOptions(options: ManagementLockOptions): {
+  timeoutMs: number;
+  signal?: AbortSignal;
+  onWait?: (elapsedMs: number) => void;
+} {
+  const timeoutMs = options.lockTimeoutMs ?? DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS;
+  return {
+    timeoutMs,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(options.onWait === undefined ? {} : { onWait: options.onWait }),
+  };
+}
+
+/**
+ * Lock order for every management path is fixed: **company -> employee**.
+ *
+ * `delegate`/`compact` only ever take an employee lock, so holding the company
+ * lock first can never deadlock against a task; it only serializes management
+ * operations with each other.
+ */
+async function acquireManagementLocks(
+  companyDir: string,
+  employeeName: string,
+  options: ManagementLockOptions,
+): Promise<{ company: LockHandle; employee: LockHandle }> {
+  const companyLock: EmployeeLock = createCompanyLock(companyDir);
+  const employeeLock: EmployeeLock = createEmployeeLock(companyDir, employeeName);
+  const acquire = acquireOptions(options);
+  const company = await companyLock.acquire(acquire);
+  try {
+    const employee = await employeeLock.acquire(acquire);
+    return { company, employee };
+  } catch (error) {
+    await company.release();
+    throw error;
+  }
+}
+
+/**
+ * `recruit` only needs the company lock: the employee does not exist yet.
+ */
+export async function recruitEmployeeLocked(
+  input: RecruitEmployeeInput,
+  options: RecruitOptions = {},
+): Promise<RecruitEmployeeResult> {
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const companyDir = companyDirOf(workspaceRoot);
+  const acquire = acquireOptions(options);
+  const companyLock = createCompanyLock(companyDir);
+  const handle = await companyLock.acquire(acquire);
+  try {
+    return recruitEmployee(input, {
+      workspaceRoot,
+      ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  } finally {
+    await handle.release();
+  }
+}
+
+export async function updateEmployeeLocked(
+  workspaceRoot: string,
+  name: string,
+  input: UpdateEmployeeInput,
+  options: UpdateOptions = {},
+): Promise<UpdateEmployeeResult> {
+  const companyDir = companyDirOf(workspaceRoot);
+  const target = loadEmployee(workspaceRoot, name);
+  const { company, employee } = await acquireManagementLocks(
+    companyDir,
+    target.metadata.name,
+    options,
+  );
+  try {
+    // The employee may have been purged while we waited for the locks; reloading
+    // makes that fail here, before any write, instead of mid-update.
+    loadEmployee(workspaceRoot, target.metadata.name);
+    return updateEmployee(workspaceRoot, target.metadata.name, input, {
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  } finally {
+    await employee.release();
+    await company.release();
+  }
+}
+
+/**
+ * `fire` keeps the invariant "a waiting delegate sees an inactive employee".
+ *
+ * Order (see the plan): company lock -> employee lock -> mark inactive ->
+ * release the employee lock -> purge -> release the company lock. The purge is
+ * the only destructive step and happens *after* the employee lock is released,
+ * so a queued delegate reloads metadata, sees `active: false`, and fails with
+ * `EMPLOYEE_INACTIVE` instead of racing a directory deletion. A lock timeout is
+ * raised by the acquire step, i.e. before anything is deleted.
+ */
+export async function fireEmployeeLocked(
+  workspaceRoot: string,
+  name: string,
+  input: FireEmployeeInput = {},
+  options: FireOptions = {},
+): Promise<FireEmployeeResult> {
+  if (input.purge && !input.confirmPurge) {
+    // Mirror operations.fireEmployee: refuse before touching anything.
+    throw new RteamError(
+      "PURGE_CONFIRMATION_REQUIRED",
+      `Refusing to purge "${name}" without explicit confirmation`,
+      { hint: "Re-run with --yes to delete the employee directory and all session history." },
+    );
+  }
+  const companyDir = companyDirOf(workspaceRoot);
+  const target = loadEmployee(workspaceRoot, name);
+  const { company, employee } = await acquireManagementLocks(
+    companyDir,
+    target.metadata.name,
+    options,
+  );
+  let fired: FireEmployeeResult;
+  try {
+    try {
+      // Mark inactive while the employee lock is still held so waiters reload and
+      // observe it, then release before the (potentially slow) directory removal.
+      fired = fireEmployee(workspaceRoot, target.metadata.name, {}, {
+        ...(options.now === undefined ? {} : { now: options.now }),
+      });
+    } finally {
+      await employee.release();
+    }
+    if (!input.purge) return fired;
+    return fireEmployee(workspaceRoot, target.metadata.name, {
+      purge: true,
+      confirmPurge: true,
+    }, {
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  } finally {
+    // Release the company lock on every path, including a failed inactive write.
+    await company.release();
+  }
+}
+
+function companyDirOf(workspaceRoot: string): string {
+  return companyPaths(workspaceRoot).companyDir;
+}

@@ -130,6 +130,7 @@ export class RpcProcess {
             RTEAM_HANDOFF_PATH: join(this.employeeDir, "sessions", "handoff.json"),
             // Always explicit: never inherit a stale value from the parent process.
             RTEAM_APPLY_BEHAVIOR: options.applyBehavior === false ? "0" : "1",
+            RTEAM_DELEGATION_CHAIN: (options.delegationChain ?? []).join(","),
         };
         try {
             this.child = spawn(command, args, {

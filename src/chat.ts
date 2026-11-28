@@ -267,6 +267,8 @@ function runTui(
     // The chat TUI is an authoritative run: let the rteam-agent extension apply
     // the employee model/thinking. Never rely on an inherited value.
     RTEAM_APPLY_BEHAVIOR: "1",
+    // A chat is a top-level run: it must never inherit a delegation chain.
+    RTEAM_DELEGATION_CHAIN: "",
   };
 
   return new Promise<TuiExit>((resolvePromise, rejectPromise) => {

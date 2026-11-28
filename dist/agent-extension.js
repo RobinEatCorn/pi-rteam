@@ -3,9 +3,11 @@ import { join } from "node:path";
 import { isPlainObject, readJsonIfExists } from "./fs-utils.js";
 import { hasPermission } from "./permissions.js";
 import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, } from "./employee.js";
-import { consultMany, compactEmployee, delegateEmployee, } from "./runtime.js";
+import { consultMany, compactEmployee, delegateEmployee, delegateMany, } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
+import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, updateEmployeeLocked, } from "./management.js";
+import { assertDelegationAllowed, readDelegationPath, } from "./delegation.js";
 import { parseThinkingLevel, readConfiguredBehavior } from "./thinking.js";
 import { checkProtectedToolCall } from "./guard.js";
 import { writeHandoff } from "./handoff.js";
@@ -18,11 +20,15 @@ const DEFAULT_OPERATIONS = {
     getEmployeeDetails,
     getEmployeeHistory,
     delegateEmployee,
+    delegateMany,
     consultMany,
     compactEmployee,
     recruitEmployee,
+    recruitEmployeeLocked,
     updateEmployee,
+    updateEmployeeLocked,
     fireEmployee,
+    fireEmployeeLocked,
 };
 /**
  * `RTEAM_APPLY_BEHAVIOR=0` disables applying the employee model/thinking.
@@ -171,6 +177,28 @@ function runnerOptions(params, signal) {
         ...(signal === undefined ? {} : { signal }),
     };
 }
+/**
+ * Management (`recruit`/`update`/`fire`) lock wait. Defaults to 30 s so a
+ * management call cannot queue forever behind a long-running task; the model can
+ * override it with the existing `lockTimeoutSeconds` parameter.
+ */
+function managementLockOptions(params, signal) {
+    const lockTimeoutMs = secondsToMs(numberParam(params, "lockTimeoutSeconds"), "lockTimeoutSeconds");
+    return {
+        lockTimeoutMs: lockTimeoutMs ?? DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS,
+        ...(signal === undefined ? {} : { signal }),
+    };
+}
+/**
+ * Delegation path of the current run: `[ancestors..., thisEmployee]`.
+ * Reads `RTEAM_DELEGATION_CHAIN`, which `RpcProcess` always writes explicitly.
+ */
+function delegationPath(employee, signal) {
+    if (signal?.aborted) {
+        throw new RteamError("TASK_ABORTED", "Delegation was aborted before it started");
+    }
+    return readDelegationPath(process.env, employee);
+}
 function permissionsParam(params) {
     const value = params.permissions;
     if (value === undefined)
@@ -201,6 +229,13 @@ function assertPermission(caller, permission) {
 }
 function formatUsage(result) {
     return `${result.usage.totalTokens} tokens, $${result.usage.cost.toFixed(4)}`;
+}
+function formatDelegateEntry(entry) {
+    if (entry.error !== undefined) {
+        const code = entry.code === undefined ? "" : ` [${entry.code}]`;
+        return `Delegation to ${entry.target} failed${code}: ${entry.error}`;
+    }
+    return formatDelegate(entry.result);
 }
 function formatDelegate(result) {
     const parts = [`Delegated to ${result.target} (from ${result.from}).`, result.text];
@@ -524,13 +559,24 @@ export function createRteamAgentExtension(identity, options = {}) {
         // RPC: do not call ctx.compact() from the tool or from turn_end. The
         // delegate supervisor consumes this request at the task boundary, runs
         // RPC compact, and creates the new generation without aborting the task.
-        if (compactInFlight) {
-            throw new RteamError("INVALID_INPUT", "A self-compaction is already in progress");
+        //
+        // Parallel tool calls can reach this point at the same time, so the request
+        // is claimed synchronously before the first `await`-free write: one queued
+        // request per run, a second call is rejected instead of overwriting it.
+        if (compactInFlight || pendingSelfCompact) {
+            throw new RteamError("INVALID_INPUT", "A self-compaction is already queued or in progress");
         }
+        pendingSelfCompact = true;
         const request = createCompactRequest(caller.metadata, "rpc", now());
         const path = requestPath(identity);
-        writeCompactRequest(identity.employeeDir, request);
-        appendRequest("rpc", `${request.employee}-${request.requestedAt}`);
+        try {
+            writeCompactRequest(identity.employeeDir, request);
+            appendRequest("rpc", `${request.employee}-${request.requestedAt}`);
+        }
+        catch (error) {
+            pendingSelfCompact = false;
+            throw error;
+        }
         return {
             text: `Compaction is queued for the task boundary (${path}). The rteam delegate supervisor will compact and create the next generation after this task settles.`,
             details: {
@@ -589,17 +635,27 @@ export function createRteamAgentExtension(identity, options = {}) {
                 throw new RteamError("INVALID_INPUT", "task is required for delegate");
             }
             const expectedOutput = stringParam(params, "expectedOutput");
-            const results = [];
-            for (const target of targets) {
-                results.push(await operations.delegateEmployee(identity.workspaceRoot, target, {
-                    task,
-                    from: identity.employee,
-                    ...(expectedOutput === undefined ? {} : { expectedOutput }),
-                }, runnerOptions(params, signal)));
-            }
+            // Cycle/depth guard: the path is [..ancestors, this employee].
+            const currentPath = delegationPath(identity.employee, signal);
+            assertDelegationAllowed(currentPath, targets);
+            // All targets start at once (no concurrency limit). Duplicate targets queue
+            // on the employee FIFO lock, and a failure never cancels the others.
+            const results = await operations.delegateMany(identity.workspaceRoot, targets, {
+                task,
+                from: identity.employee,
+                ...(expectedOutput === undefined ? {} : { expectedOutput }),
+            }, { ...runnerOptions(params, signal), delegationChain: currentPath });
+            const failed = results.some((entry) => entry.error !== undefined);
             return {
-                text: results.map(formatDelegate).join("\n\n"),
-                details: { action, ok: true, caller: identity.employee, result: results },
+                text: results.map(formatDelegateEntry).join("\n\n"),
+                details: {
+                    action,
+                    ok: !failed,
+                    caller: identity.employee,
+                    chain: currentPath,
+                    result: results,
+                    ...(failed ? { errors: results.filter((entry) => entry.error !== undefined).map((entry) => ({ target: entry.target, error: entry.error, code: entry.code })) } : {}),
+                },
             };
         }
         if (action === "consult") {
@@ -616,6 +672,7 @@ export function createRteamAgentExtension(identity, options = {}) {
             const generation = positiveIntegerParam(params, "generation");
             const results = await operations.consultMany(identity.workspaceRoot, targets, { question, from: identity.employee, ...(generation === undefined ? {} : { generation }) }, {
                 ...runnerOptions(params, signal),
+                delegationChain: delegationPath(identity.employee, signal),
                 ...(concurrency === undefined ? {} : { concurrency }),
             });
             return {
@@ -630,7 +687,7 @@ export function createRteamAgentExtension(identity, options = {}) {
                 return scheduled;
             }
             assertPermission(caller, "compactOthers");
-            const result = await operations.compactEmployee(identity.workspaceRoot, target, runnerOptions(params, signal));
+            const result = await operations.compactEmployee(identity.workspaceRoot, target, { ...runnerOptions(params, signal), delegationChain: delegationPath(identity.employee, signal) });
             return {
                 text: formatCompact(result),
                 details: { action, ok: true, caller: identity.employee, target, result },
@@ -652,7 +709,7 @@ export function createRteamAgentExtension(identity, options = {}) {
             if (booleanParam(params, "clearThinking") === true) {
                 throw new RteamError("INVALID_INPUT", "clearThinking is not supported for recruit");
             }
-            const result = operations.recruitEmployee({
+            const result = await operations.recruitEmployeeLocked({
                 name: target,
                 ...(description === undefined ? {} : { description }),
                 ...(permissions === undefined ? {} : { permissions }),
@@ -660,7 +717,10 @@ export function createRteamAgentExtension(identity, options = {}) {
                 ...(agentsMd === undefined ? {} : { agentsMd }),
                 ...(model === undefined ? {} : { model }),
                 ...(thinking === undefined ? {} : { thinking }),
-            }, { workspaceRoot: identity.workspaceRoot });
+            }, {
+                workspaceRoot: identity.workspaceRoot,
+                ...managementLockOptions(params, signal),
+            });
             return {
                 text: `Recruited ${target}.\nSession: ${result.sessionFile}`,
                 details: {
@@ -695,7 +755,7 @@ export function createRteamAgentExtension(identity, options = {}) {
             if (settings !== undefined && (typeof settings !== "object" || settings === null || Array.isArray(settings))) {
                 throw new RteamError("INVALID_INPUT", "settings must be an object");
             }
-            const result = operations.updateEmployee(identity.workspaceRoot, target, {
+            const result = await operations.updateEmployeeLocked(identity.workspaceRoot, target, {
                 ...(description === undefined ? {} : { description }),
                 ...(permissions === undefined ? {} : { permissions }),
                 ...(tools === undefined ? {} : { tools }),
@@ -704,7 +764,7 @@ export function createRteamAgentExtension(identity, options = {}) {
                 ...(thinking === undefined ? {} : { thinking }),
                 ...(clearThinking ? { thinking: null } : {}),
                 ...(settings === undefined ? {} : { settings: settings }),
-            });
+            }, managementLockOptions(params, signal));
             return {
                 text: [
                     `Updated ${target}.`,
@@ -729,10 +789,7 @@ export function createRteamAgentExtension(identity, options = {}) {
         const target = oneTargetOf(params, identity.employee);
         const purge = booleanParam(params, "purge") === true;
         const confirmPurge = booleanParam(params, "confirmPurge") === true;
-        const result = operations.fireEmployee(identity.workspaceRoot, target, {
-            purge,
-            confirmPurge,
-        });
+        const result = await operations.fireEmployeeLocked(identity.workspaceRoot, target, { purge, confirmPurge }, managementLockOptions(params, signal));
         return {
             text: result.purged ? `Purged ${target}.` : `Fired ${target} (inactive, sessions preserved).`,
             details: { action, ok: true, caller: identity.employee, target, result },
@@ -868,21 +925,26 @@ export function createRteamAgentExtension(identity, options = {}) {
             promptSnippet: "Use rteam to list employees, delegate work, consult teammates, compact sessions, or manage the company when allowed.",
             promptGuidelines: [
                 "Use rteam action=list/show/history to inspect the company before delegating or consulting.",
-                "Use rteam action=delegate with target and task to hand work to another employee; results are returned synchronously.",
-                "Use rteam action=consult with target and question for a one-shot answer that does not write to the target session.",
+                "Use rteam action=delegate with target and task to hand work to another employee; the call returns when every target settled.",
+                "Different employees can work in parallel: pass several targets to one delegate call, or write several independent delegate calls (for example Promise.all in codemode). Same-employee calls queue on the employee lock instead of running together.",
+                "Delegation is limited to 3 levels and cannot loop back to an employee already in the current chain.",
+                "Use rteam action=consult with target and question for a one-shot answer that does not write to the target session (up to 4 in parallel by default).",
                 "Use rteam action=compact with target=\"self\" to request self-compaction; in RPC tasks it runs at the task boundary.",
                 "Use rteam action=update with target and model/thinking to change an employee's configured model or thinking level (clearThinking removes the thinking override).",
                 "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
             ],
             parameters: RTEAM_TOOL_SCHEMA,
-            executionMode: "sequential",
             async execute(_toolCallId, params, signal, _onUpdate, ctx) {
                 const action = typeof params.action === "string" ? params.action : "unknown";
                 try {
                     const result = await executeAction(params, ctx, signal);
+                    // Partial multi-target failures keep their successes in `text`, but the
+                    // call itself is still an error so the caller cannot miss it.
+                    const isError = result.details.ok === false ? true : undefined;
                     return {
                         content: [{ type: "text", text: result.text }],
                         details: result.details,
+                        ...(isError === undefined ? {} : { isError }),
                     };
                 }
                 catch (error) {

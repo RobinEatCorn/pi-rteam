@@ -14,6 +14,11 @@ export interface TaskRunnerOptions {
     globalAgentDir?: string;
     /** `--no-trust-project`: force project isolation for this run. */
     noTrustProject?: boolean;
+    /**
+     * Ancestor employees that led to this run, written to the child as
+     * `RTEAM_DELEGATION_CHAIN`. `undefined`/`[]` starts a fresh chain.
+     */
+    delegationChain?: readonly string[];
 }
 export interface DelegateInput {
     task: string;
@@ -106,6 +111,19 @@ export interface ConsultManyResult {
     result?: ConsultResult;
     error?: string;
 }
+/**
+ * Outcome of one `delegateMany` target.
+ *
+ * A failed target never cancels the other targets and never drops their text:
+ * successes and failures are reported side by side, in input order.
+ */
+export interface DelegateManyResult {
+    target: string;
+    result?: DelegateResult;
+    error?: string;
+    /** rteam error code when available (`TASK_FAILED`, `LOCK_TIMEOUT`, ...). */
+    code?: string;
+}
 export declare function delegateEmployee(workspaceRoot: string, targetName: string, input: DelegateInput, options?: TaskRunnerOptions): Promise<DelegateResult>;
 export declare function snapshotSession(source: string): {
     directory: string;
@@ -129,6 +147,16 @@ export declare function consultEmployee(workspaceRoot: string, targetName: strin
 export declare function consultMany(workspaceRoot: string, targetNames: readonly string[], input: ConsultInput, options?: TaskRunnerOptions & {
     concurrency?: number;
 }): Promise<ConsultManyResult[]>;
+/**
+ * Run one delegation per target, all at once.
+ *
+ * There is deliberately no concurrency limit: N targets start N pi processes.
+ * Duplicate targets are not filtered either — they queue on the employee FIFO
+ * lock, so the same employee still runs one task at a time. A failure is
+ * captured per target (never cancels the others) and results keep the input
+ * order, so callers can zip them with the requested targets.
+ */
+export declare function delegateMany(workspaceRoot: string, targetNames: readonly string[], input: DelegateInput, options?: TaskRunnerOptions): Promise<DelegateManyResult[]>;
 export declare function compactEmployee(workspaceRoot: string, targetName: string, options?: TaskRunnerOptions): Promise<CompactResult>;
 export declare function getEmployeeStatus(workspaceRoot: string, targetName: string, options?: TaskRunnerOptions): Promise<EmployeeStatus>;
 //# sourceMappingURL=runtime.d.ts.map

@@ -875,3 +875,97 @@ Project `.pi/extensions/probe.ts` registers `probe_tool` (factory load) and
 Boundaries: project trust executes project extension code inside employee
 processes; deny (exact or glob) is the only tool boundary in trusted mode;
 concurrent `/trust` answers can overwrite each other (pi locks per overlay path).
+
+## 13. Parallel delegation, lock scopes, and delegation chains
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-parallel-employees.md`. Probe evidence:
+> `plan/rteam-parallel-employees-probe-report.md`. Report:
+> `plan/rteam-parallel-employees-report.md`.
+
+Scope: the `rteam` tool no longer declares `executionMode: "sequential"`, so
+different employees delegate in parallel (no concurrency limit) while the same
+employee still queues; `recruit`/`update`/`fire` stay globally serialized behind a
+company mutation lock with a 30 s default wait; delegation is capped at 3 levels
+and cannot loop.
+
+### 13.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 209/209 | +27 over the project-trust baseline of 182 |
+| `npm run compile` | ✅ | `dist/**` regenerated |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end suite |
+
+Covered by the suite:
+
+- `test/parallel-delegate.test.ts` (5 tests): three different targets finish in
+  about one target's time (parallel), repeated targets take at least two full runs
+  (employee FIFO lock), a failing target keeps the successful one and reports
+  `EMPLOYEE_NOT_FOUND` in input order, and every child process receives
+  `RTEAM_DELEGATION_CHAIN` (empty string when there is no chain, `lead,alice` when
+  ancestors are passed) with one pi process per target.
+- `test/delegation.test.ts` (6 tests): chain parsing (valid, empty, whitespace),
+  damaged entries are flagged instead of dropped, `readDelegationPath` appends the
+  current employee and fails closed with `DELEGATION_CHAIN_INVALID`,
+  `assertDelegationAllowed` rejects cycles back to any ancestor, allows depth 1→2
+  and 2→3, and rejects the 4th level with `DELEGATION_DEPTH_EXCEEDED`.
+- `test/management-lock.test.ts` (9 tests): the company lock lives in
+  `locks/.company` and is independent of an employee lock; `update` waits for a
+  running delegate and applies on the reloaded employee; `fire` marks inactive only
+  after the lock is free; `fire --purge` waits for the run, keeps the lock scope,
+  and deletes afterwards; a purge/update timeout fails with `LOCK_TIMEOUT` before
+  anything is deleted; `recruit` serializes on the company lock; a delegate queued
+  behind `fire` (three processes) observes `EMPLOYEE_INACTIVE`; a failed inactive
+  write still releases company + employee locks.
+- `test/cli-parallel-delegate.test.ts` (4 tests): `rteam delegate a b c` prints in
+  target order and takes less than twice a single-target run; a failing target
+  yields exit 1 while the other targets still print; `--json` keeps input order
+  with per-target `error`/`code`; `recruit`/`update`/`fire` advertise
+  `--lock-timeout` and accept it.
+- `test/agent-extension.test.ts` (+3 tests): the registered tool has no
+  `executionMode`; a 3-target delegate reaches peak concurrency 3, keeps input
+  order, marks the tool result `isError` while keeping the successes;
+  `DELEGATION_CYCLE`/`DELEGATION_DEPTH_EXCEEDED`/`DELEGATION_CHAIN_INVALID` reject
+  before any operation runs; management actions honor `lockTimeoutSeconds`.
+
+### 13.2 Real pi 1.7 evidence (headless, `/tmp` workspace)
+
+Real `pi --print` driven by an offline scripted provider, with the **generated
+`rteam-agent.ts` extension** loaded from a real recruited employee profile, and a
+stand-in `pi` (`RTEAM_PI_BIN`) for the delegated children that logs start/end.
+
+| Scenario | Observed |
+|---|---|
+| Two `rteam` delegate calls in one assistant message (bob, carol) | children started at the same millisecond, both ended at ~900 ms → parallel |
+| Two delegate calls to the **same** target (bob, bob) | second child started 262 ms after the first ended → serialized by the employee lock |
+| Chain propagation | both children saw `RTEAM_DELEGATION_CHAIN=alice` |
+| Parent chain `carol`, target `carol` | tool result `DELEGATION_CYCLE: carol -> alice -> carol`; no child process spawned |
+| Same-target ordering with `Promise.all` in codemode | covered by the unit-level `NestedToolCallRunner` probe; no `executionMode` → peak 3, `sequential` → peak 1 |
+
+### 13.3 Manual acceptance matrix (⏳ pending)
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | Two different employees delegate from one codemode `Promise.all` in a real TUI | ⏳ pending | Watch both targets progress simultaneously and compare wall-clock time with a serial baseline |
+| 2 | Same-employee double delegate from the TUI | ⏳ pending | Confirm the second call reports waiting on the employee lock and starts after the first |
+| 3 | Delegation cycle from a real model (A→B→A) | ⏳ pending | Let A delegate to B and B try A; expect `DELEGATION_CYCLE` in the tool result |
+| 4 | 4th-level delegation rejection | ⏳ pending | Chain A→B→C, let C delegate; expect `DELEGATION_DEPTH_EXCEEDED` |
+| 5 | `rteam update` during a long delegate | ⏳ pending | Confirm `LOCK_TIMEOUT` after 30 s (or `--lock-timeout`) instead of a silent wait |
+| 6 | `fire --purge` during a long delegate | ⏳ pending | Confirm it waits, then deletes only after the task returns, and the transcript is not lost |
+
+Boundaries: parallel delegation multiplies pi processes, memory, and token spend;
+locks cover employees, generations, and management state, not arbitrary tool side
+effects; the depth limit is a product rule and shell-based `rteam delegate`
+always restarts at depth 1.

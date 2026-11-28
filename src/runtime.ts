@@ -6,7 +6,7 @@ import {
   type LockHandle,
   type LockOwner,
 } from "./types.js";
-import { RteamError, asErrorMessage } from "./errors.js";
+import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { loadEmployee } from "./employee.js";
 import { inspectGeneration } from "./generation.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
@@ -40,6 +40,11 @@ export interface TaskRunnerOptions {
   globalAgentDir?: string;
   /** `--no-trust-project`: force project isolation for this run. */
   noTrustProject?: boolean;
+  /**
+   * Ancestor employees that led to this run, written to the child as
+   * `RTEAM_DELEGATION_CHAIN`. `undefined`/`[]` starts a fresh chain.
+   */
+  delegationChain?: readonly string[];
 }
 
 export interface DelegateInput {
@@ -139,6 +144,20 @@ export interface ConsultManyResult {
   target: string;
   result?: ConsultResult;
   error?: string;
+}
+
+/**
+ * Outcome of one `delegateMany` target.
+ *
+ * A failed target never cancels the other targets and never drops their text:
+ * successes and failures are reported side by side, in input order.
+ */
+export interface DelegateManyResult {
+  target: string;
+  result?: DelegateResult;
+  error?: string;
+  /** rteam error code when available (`TASK_FAILED`, `LOCK_TIMEOUT`, ...). */
+  code?: string;
 }
 
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
@@ -241,6 +260,7 @@ function rpcOptions(
     ...toolStrategy(employee, trust.trusted),
     ...(options.piCommand === undefined ? {} : { piCommand: options.piCommand }),
     ...(options.env === undefined ? {} : { env: options.env }),
+    delegationChain: options.delegationChain ?? [],
   } as const;
 }
 
@@ -837,6 +857,36 @@ export async function consultMany(
     } catch (error) {
       return { target, error: asErrorMessage(error) };
     }
+  });
+}
+
+/**
+ * Run one delegation per target, all at once.
+ *
+ * There is deliberately no concurrency limit: N targets start N pi processes.
+ * Duplicate targets are not filtered either — they queue on the employee FIFO
+ * lock, so the same employee still runs one task at a time. A failure is
+ * captured per target (never cancels the others) and results keep the input
+ * order, so callers can zip them with the requested targets.
+ */
+export async function delegateMany(
+  workspaceRoot: string,
+  targetNames: readonly string[],
+  input: DelegateInput,
+  options: TaskRunnerOptions = {},
+): Promise<DelegateManyResult[]> {
+  const settled = await Promise.allSettled(
+    targetNames.map((target) => delegateEmployee(workspaceRoot, target, input, options)),
+  );
+  return settled.map((entry, index) => {
+    const target = targetNames[index] as string;
+    if (entry.status === "fulfilled") return { target, result: entry.value };
+    const error = entry.reason;
+    return {
+      target,
+      error: asErrorMessage(error),
+      ...(isRteamError(error) ? { code: error.code } : {}),
+    };
   });
 }
 

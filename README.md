@@ -388,10 +388,21 @@ the operator's `trust.json` lives) and `--no-trust-project` (force the isolated
 `-na` launch). See [Project trust](#project-trust) for the rules and the security
 implications.
 
-Delegation is synchronous. Multiple targets run serially by default. The target
-gets a user message containing the caller, task, expected output, and a request
-for a concise final report. The caller receives the final assistant text, usage,
-generation, compaction count, restart count, and any RPC UI warnings.
+Delegation is synchronous, and **different targets run in parallel with no
+concurrency limit**: `rteam delegate a b c` starts three pi processes at once.
+Results are printed in the order you named the targets, and a failure is reported
+per target — it never cancels or hides the others (exit code is non-zero when at
+least one target failed). Repeating a target is allowed; those calls queue on
+that employee's FIFO lock, so the same employee still runs one task at a time.
+
+The target gets a user message containing the caller, task, expected output, and a
+request for a concise final report. The caller receives the final assistant text,
+usage, generation, compaction count, restart count, and any RPC UI warnings.
+
+Parallel delegation costs N pi processes and N model streams at the same time;
+reduce the number of targets if the machine or the token budget cannot take it.
+Delegation is also limited to **3 levels** (A → B → C) and cannot loop back to an
+employee already in the chain: see [Delegation chains](#delegation-chains).
 
 `consult` options:
 
@@ -927,10 +938,34 @@ were not verified on a real Windows machine in this phase.
 
 ## Execution, locking, and cancellation
 
-`delegate`, `compact`, and `chat` take a per-employee cross-process FIFO lock.
-The queue is ticket-based; a stale owner is recovered only when its process is
-gone. Live processes are never preempted. `consult` and `status` do not take the
-write lock.
+`delegate`, `compact`, and `chat` take a per-employee cross-process FIFO lock
+(`.rteam/locks/<employee>/`). The queue is ticket-based; a stale owner is
+recovered only when its process is gone. Live processes are never preempted.
+`consult`, `status`, `list`, `show`, and `history` take no lock at all.
+
+There are two lock scopes:
+
+| Scope | Directory | Taken by | Held for |
+| --- | --- | --- | --- |
+| employee | `.rteam/locks/<employee>/` | `delegate`, `compact`, `chat`, `update`, `fire` | the whole run |
+| company mutation | `.rteam/locks/.company/` | `recruit`, `update`, `fire` | the whole call |
+
+`recruit`/`update`/`fire` are **management** operations and stay globally
+serialized: they take the company mutation lock, and `update`/`fire` also take the
+employee lock in the fixed order **company -> employee**. Different employees still
+run delegated tasks in parallel, because `delegate` never takes the company lock.
+
+Management operations wait at most **30 s** for their locks by default
+(`--lock-timeout <seconds>`, or the tool's `lockTimeoutSeconds`) and then fail
+with `LOCK_TIMEOUT` instead of queueing forever behind a long task. For
+`fire --purge` the timeout fires before anything is deleted.
+
+`fire --purge` order: company lock -> employee lock -> mark the employee inactive ->
+release the employee lock -> delete the directory -> release the company lock. A
+delegate that was queued behind the run reloads the employee after it gets the
+lock, so it either sees `EMPLOYEE_INACTIVE` or (after the purge) `EMPLOYEE_NOT_FOUND`;
+it never hangs and never loses an in-flight transcript. Employee lock directories
+survive a purge.
 
 Non-interactive work is always `pi --mode rpc`; rteam does not use JSON/print mode
 for delegation. The RPC runner:
@@ -1074,7 +1109,7 @@ The extension registers one `rteam` tool:
 | Action | Permission | Behavior |
 |---|---|---|
 | `list`, `show`, `history` | none | Read company/profile/generation data |
-| `delegate` | `delegate` | Run another active employee synchronously |
+| `delegate` | `delegate` | Run one or more other active employees; different targets run in parallel, the same target queues |
 | `consult` | `consult` | Snapshot consultation of the current or a given generation; never writes the target session |
 | `compact` self | `compactSelf` | Safe-point self-compaction |
 | `compact` other | `compactOthers` | Compact another employee with its lock |
@@ -1088,11 +1123,50 @@ generation that is not recorded or is broken is reported per target as
 generation in the text (`[generation N; usage]`) and in
 `details.result[].result.generation`.
 
+`delegate` accepts `task`, `expectedOutput`, `target` (one name or an array), `timeoutSeconds`, `lockTimeoutSeconds`, and `maxGenerations`. All targets start at once; results keep the requested order and a failed target does not cancel the others (the tool result is `isError: true` but still contains the successful targets' answers). Repeating a target is allowed and serialized by the employee lock, and independent `rteam` calls — several in one message, or `Promise.all` in a codemode script — really do run in parallel.
+
+When one target fails, `details.result` still holds every target (in input order) with `error`/`code` on the failures, and `details.errors` lists just those. Nothing is retried.
+
 `recruit` accepts `model` and `thinking`; `update` accepts `model`, `thinking`,
 and `clearThinking` (deletes `settings.defaultThinkingLevel`). Passing `thinking`
 and `clearThinking` together is an error. These parameters write the same
 employee settings as the CLI; they are applied by the extension on the next
 start, not by the running process.
+
+`recruit`/`update`/`fire` take the management locks (company, plus employee for
+`update`/`fire`) and honor `lockTimeoutSeconds`; the default is 30 s, so a
+management call fails with `LOCK_TIMEOUT` instead of blocking behind a long task.
+
+The tool is registered **without** pi's `executionMode: "sequential"` hint. pi is
+therefore free to schedule independent `rteam` calls concurrently, and the
+employee/company locks are what keep state-changing work correct. Note that this
+applies to the whole assistant message: `bash`/`edit`/`write` calls in the same
+message can now really execute at the same time as an `rteam` call, so avoid
+pairing an `rteam` write operation with an unrelated file edit in one message.
+
+#### Delegation chains
+
+Delegations are limited to **3 employee levels** and must not loop:
+
+- Every delegated run receives `RTEAM_DELEGATION_CHAIN` (comma-separated
+  ancestors, no current employee) from the rteam wrapper. `rpc.ts` and `chat.ts`
+  always write it explicitly — an empty string when the run starts a fresh chain —
+  so a `status`/`consult`/`chat` launch can never inherit an unrelated chain.
+- Before delegating, the extension builds `currentPath = [...ancestors, self]`.
+  A target already in `currentPath` is rejected with `DELEGATION_CYCLE`; a
+  `currentPath` of 3 employees cannot delegate further
+  (`DELEGATION_DEPTH_EXCEEDED`). On success the unchanged `currentPath` is passed
+  to the children.
+- Only valid employee names are accepted. A damaged or unknown entry makes the
+  chain unusable and the delegation fails with `DELEGATION_CHAIN_INVALID`; entries
+  are never silently dropped, because dropping would shorten the path and loosen
+  the checks.
+- `consult` and `compact` children receive the same chain, so a delegation started
+  from inside a consulted session still counts as a hop.
+
+Known gap: a shell command such as `rteam delegate ...` (the CLI) is a fresh
+process with no ancestors, so its depth counter always restarts at 1. The chain
+limit protects rteam's own delegation path, not shell-based recursion.
 
 The tool enforces permissions from the wrapper identity, not from tool arguments.
 Errors are returned as tool results with an `isError` flag and a structured error
@@ -1139,8 +1213,10 @@ The acceptance checklist is [`docs/acceptance.md`](docs/acceptance.md). It cover
 - Phase 3 chat presentation inheritance;
 - Phase 4 employee model/thinking configuration (see §9 of the checklist and
   [`plan/rteam-phase-4-report.md`](plan/rteam-phase-4-report.md));
-- consult by generation (§11), codemode defaults (§10), and project trust /
-  dynamic tools / fd-rg cache (§12 + `plan/rteam-project-trust-tools-cache-report.md`).
+- consult by generation (§11), codemode defaults (§10), project trust /
+  dynamic tools / fd-rg cache (§12 + `plan/rteam-project-trust-tools-cache-report.md`);
+- parallel delegation, the lock scopes, and delegation chains (§13 +
+  `plan/rteam-parallel-employees-report.md`).
 
 The deterministic command is:
 
@@ -1218,6 +1294,23 @@ contain the design rationale.
   changes made in a chat TUI live in the overlay (and the session) and are
   regenerated from the operator/employee settings on the next chat. Only
   `--no-user-settings` writes the employee `settings.json`.
+- **Parallel delegation has no concurrency limit.** `rteam delegate a b c d` starts
+  four pi processes and four model streams at once; memory, CPU, tokens, and
+  provider rate limits scale with the number of targets. rteam does not throttle
+  or deduplicate targets.
+- **Removing the sequential hint widens concurrency inside one message.** Because
+  the `rteam` tool no longer declares `executionMode: "sequential"`, pi may run an
+  `rteam` call at the same time as `bash`/`edit`/`write` from the same assistant
+  message. Locks only protect employees, generations, and management state — not
+  arbitrary file edits.
+- **Delegation depth is a product limit, not a deadlock proof.** Depth 3 plus cycle
+  rejection covers rteam-to-rteam recursion; a `rteam delegate` executed through
+  `bash` starts a fresh process and always counts as depth 1, and non-rteam lock
+  waits still rely on the lock timeout.
+- **Management operations can fail instead of waiting.** `recruit`/`update`/`fire`
+  give up after 30 s (`--lock-timeout`/`lockTimeoutSeconds`) with `LOCK_TIMEOUT`
+  when a long task holds the employee lock. Raise the timeout when that is
+  expected; `fire --purge` never deletes anything after a timeout.
 - **Project trust is inherited, and it is powerful.** With the operator's trust
   entry set, every employee's chat/RPC loads the workspace `.pi` packages and
   extensions, which run arbitrary code inside the employee's pi process. Status

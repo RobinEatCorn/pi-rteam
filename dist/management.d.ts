@@ -1,0 +1,45 @@
+import type { FireEmployeeInput, FireEmployeeResult, RecruitEmployeeInput, RecruitEmployeeResult, UpdateEmployeeInput, UpdateEmployeeResult } from "./types.js";
+/**
+ * Company-level mutation (recruit/update/fire) lock policy.
+ *
+ * Management operations stay globally serialized while `delegate` runs in
+ * parallel across employees. A management call that cannot get the locks within
+ * the timeout fails with `LOCK_TIMEOUT` instead of queueing forever behind a
+ * long-running task.
+ */
+export declare const DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS = 30000;
+export interface ManagementLockOptions {
+    /** Lock wait budget. `undefined` uses {@link DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS}. */
+    lockTimeoutMs?: number;
+    /** Called once after waiting for a while, for user-facing notices. */
+    onWait?: (elapsedMs: number) => void;
+    signal?: AbortSignal;
+}
+export interface RecruitOptions extends ManagementLockOptions {
+    workspaceRoot?: string;
+    globalAgentDir?: string;
+    now?: Date;
+}
+export interface UpdateOptions extends ManagementLockOptions {
+    now?: Date;
+}
+export interface FireOptions extends ManagementLockOptions {
+    now?: Date;
+}
+/**
+ * `recruit` only needs the company lock: the employee does not exist yet.
+ */
+export declare function recruitEmployeeLocked(input: RecruitEmployeeInput, options?: RecruitOptions): Promise<RecruitEmployeeResult>;
+export declare function updateEmployeeLocked(workspaceRoot: string, name: string, input: UpdateEmployeeInput, options?: UpdateOptions): Promise<UpdateEmployeeResult>;
+/**
+ * `fire` keeps the invariant "a waiting delegate sees an inactive employee".
+ *
+ * Order (see the plan): company lock -> employee lock -> mark inactive ->
+ * release the employee lock -> purge -> release the company lock. The purge is
+ * the only destructive step and happens *after* the employee lock is released,
+ * so a queued delegate reloads metadata, sees `active: false`, and fails with
+ * `EMPLOYEE_INACTIVE` instead of racing a directory deletion. A lock timeout is
+ * raised by the acquire step, i.e. before anything is deleted.
+ */
+export declare function fireEmployeeLocked(workspaceRoot: string, name: string, input?: FireEmployeeInput, options?: FireOptions): Promise<FireEmployeeResult>;
+//# sourceMappingURL=management.d.ts.map

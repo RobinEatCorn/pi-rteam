@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {} from "./types.js";
-import { RteamError, asErrorMessage } from "./errors.js";
+import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { loadEmployee } from "./employee.js";
 import { inspectGeneration } from "./generation.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
@@ -88,6 +88,7 @@ function rpcOptions(employee, tools, options, ensureExtension = true, applyBehav
         ...toolStrategy(employee, trust.trusted),
         ...(options.piCommand === undefined ? {} : { piCommand: options.piCommand }),
         ...(options.env === undefined ? {} : { env: options.env }),
+        delegationChain: options.delegationChain ?? [],
     };
 }
 async function acquireEmployeeLock(employee, options) {
@@ -593,6 +594,29 @@ export async function consultMany(workspaceRoot, targetNames, input, options = {
         catch (error) {
             return { target, error: asErrorMessage(error) };
         }
+    });
+}
+/**
+ * Run one delegation per target, all at once.
+ *
+ * There is deliberately no concurrency limit: N targets start N pi processes.
+ * Duplicate targets are not filtered either — they queue on the employee FIFO
+ * lock, so the same employee still runs one task at a time. A failure is
+ * captured per target (never cancels the others) and results keep the input
+ * order, so callers can zip them with the requested targets.
+ */
+export async function delegateMany(workspaceRoot, targetNames, input, options = {}) {
+    const settled = await Promise.allSettled(targetNames.map((target) => delegateEmployee(workspaceRoot, target, input, options)));
+    return settled.map((entry, index) => {
+        const target = targetNames[index];
+        if (entry.status === "fulfilled")
+            return { target, result: entry.value };
+        const error = entry.reason;
+        return {
+            target,
+            error: asErrorMessage(error),
+            ...(isRteamError(error) ? { code: error.code } : {}),
+        };
     });
 }
 export async function compactEmployee(workspaceRoot, targetName, options = {}) {

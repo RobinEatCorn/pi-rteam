@@ -38,8 +38,47 @@ export interface LockStatus {
 const DEFAULT_STALE_MS = 30_000;
 const DEFAULT_POLL_MS = 50;
 
+/**
+ * Reserved lock scope name for company-wide mutations.
+ *
+ * Employee names must start with a lowercase letter, so a dot-prefixed name can
+ * never collide with an employee directory under `locks/`.
+ */
+export const COMPANY_LOCK_NAME = ".company";
+
+/**
+ * Directory of one lock scope. `name` is already validated: employee names go
+ * through `validateEmployeeName`, the company scope uses `COMPANY_LOCK_NAME`.
+ */
+function lockDirFor(companyDir: string, name: string): string {
+  return join(companyDir, "locks", name);
+}
+
 export function employeeLockDir(companyDir: string, employeeName: string): string {
-  return join(companyDir, "locks", validateEmployeeName(employeeName));
+  return lockDirFor(companyDir, validateEmployeeName(employeeName));
+}
+
+export function companyLockDir(companyDir: string): string {
+  return lockDirFor(companyDir, COMPANY_LOCK_NAME);
+}
+
+/** Where a lock scope's queue/held directories live; used by `status`/diagnostics. */
+export function lockScopeDir(companyDir: string, scope: LockScope): string {
+  return scope.kind === "company"
+    ? companyLockDir(companyDir)
+    : employeeLockDir(companyDir, scope.name);
+}
+
+export interface LockScope {
+  kind: "employee" | "company";
+  /** Employee name, or `COMPANY_LOCK_NAME` for the company scope. */
+  name: string;
+}
+
+export const COMPANY_LOCK_SCOPE: LockScope = { kind: "company", name: COMPANY_LOCK_NAME };
+
+export function employeeLockScope(employeeName: string): LockScope {
+  return { kind: "employee", name: validateEmployeeName(employeeName) };
 }
 
 function pidAlive(pid: number): boolean {
@@ -113,8 +152,9 @@ export function getLockStatus(companyDir: string, employeeName: string): LockSta
   return { held: !stale, owner, stale };
 }
 
-class FifoEmployeeLock implements EmployeeLock {
+class FifoLock implements EmployeeLock {
   readonly employeeName: string;
+  private readonly displayName: string;
   private readonly lockDir: string;
   private readonly queueDir: string;
   private readonly heldDir: string;
@@ -128,9 +168,10 @@ class FifoEmployeeLock implements EmployeeLock {
   private released = false;
   private warnedWait = false;
 
-  constructor(companyDir: string, employeeName: string, options: FifoLockOptions = {}) {
-    this.employeeName = validateEmployeeName(employeeName);
-    this.lockDir = employeeLockDir(companyDir, this.employeeName);
+  constructor(companyDir: string, scope: LockScope, options: FifoLockOptions = {}) {
+    this.employeeName = scope.name;
+    this.displayName = scope.kind === "company" ? "company mutation" : `employee "${scope.name}"`;
+    this.lockDir = lockScopeDir(companyDir, scope);
     this.queueDir = join(this.lockDir, "queue");
     this.heldDir = join(this.lockDir, "held");
     this.staleMs = options.staleMs ?? DEFAULT_STALE_MS;
@@ -175,13 +216,15 @@ class FifoEmployeeLock implements EmployeeLock {
     try {
       for (;;) {
         if (options.signal?.aborted) {
-          throw new RteamError("TASK_ABORTED", `Lock acquisition for "${this.employeeName}" was aborted`);
+          throw new RteamError("TASK_ABORTED", `Lock acquisition for ${this.displayName} was aborted`);
         }
         if (timeoutMs > 0 && Date.now() - startedAt >= timeoutMs) {
           throw new RteamError(
             "LOCK_TIMEOUT",
-            `Timed out waiting for employee "${this.employeeName}" lock`,
-            { hint: "Wait for the active task to finish, or inspect .rteam/locks/<employee>." },
+            `Timed out waiting for the ${this.displayName} lock`,
+            {
+              hint: "Wait for the active task to finish, or inspect .rteam/locks/. Raise the lock timeout if the holder is expected to finish later.",
+            },
           );
         }
 
@@ -350,10 +393,35 @@ export function createEmployeeLock(
   employeeName: string,
   options: FifoLockOptions = {},
 ): EmployeeLock {
-  return new FifoEmployeeLock(companyDir, employeeName, options);
+  return new FifoLock(companyDir, employeeLockScope(employeeName), options);
+}
+
+/**
+ * Company-wide mutation lock (`recruit`/`update`/`fire`). It is a FIFO lock in the
+ * same `locks/` tree, under the reserved `.company` scope, so it never collides
+ * with an employee and is never treated as one.
+ */
+export function createCompanyLock(companyDir: string, options: FifoLockOptions = {}): EmployeeLock {
+  return new FifoLock(companyDir, COMPANY_LOCK_SCOPE, options);
 }
 
 export async function withEmployeeLock<T>(
+  lock: EmployeeLock,
+  fn: (handle: LockHandle) => Promise<T>,
+  options: LockAcquireOptions = {},
+): Promise<T> {
+  return withLock(lock, fn, options);
+}
+
+export async function withCompanyLock<T>(
+  companyDir: string,
+  fn: (handle: LockHandle) => Promise<T>,
+  options: LockAcquireOptions & FifoLockOptions = {},
+): Promise<T> {
+  return withLock(createCompanyLock(companyDir, options), fn, options);
+}
+
+export async function withLock<T>(
   lock: EmployeeLock,
   fn: (handle: LockHandle) => Promise<T>,
   options: LockAcquireOptions = {},

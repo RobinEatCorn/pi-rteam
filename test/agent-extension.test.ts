@@ -25,6 +25,16 @@ interface BehaviorStubs {
   setModelResult?: boolean;
   /** Current pi thinking level; defaults to "off". */
   thinkingLevel?: string;
+  /** Delay each stubbed delegation, to observe parallel execution. */
+  delegateSleepMs?: number;
+  /** Targets whose stubbed delegation rejects. */
+  delegateFailTargets?: string[];
+}
+
+/** Peak number of stubbed delegations that were in flight at the same time. */
+interface DelegateConcurrency {
+  active: number;
+  peak: number;
 }
 
 interface Harness {
@@ -35,6 +45,7 @@ interface Harness {
     models: RteamExtensionModel[];
     thinkingLevels: string[];
   };
+  concurrency: DelegateConcurrency;
   calls: {
     delegate: Array<{ target: string; input: unknown; options: unknown }>;
     consult: Array<{ targets: string[]; input: unknown; options: unknown }>;
@@ -48,6 +59,7 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
   const behavior: Harness["behavior"] = { models: [], thinkingLevels: [] };
   let thinkingLevel = stubs.thinkingLevel ?? "off";
   const toolRef: { value?: RteamToolDefinition } = {};
+  const concurrency: DelegateConcurrency = { active: 0, peak: 0 };
   const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const api: RteamPiApi = {
     setModel: async (model: RteamExtensionModel) => {
@@ -72,22 +84,61 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
       return "entry-id";
     },
   };
+  const delegateStub = async (
+    _workspace: string,
+    target: string,
+    input: unknown,
+    options: unknown,
+  ): Promise<DelegateResult> => {
+    calls.delegate.push({ target, input, options });
+    concurrency.active += 1;
+    concurrency.peak = Math.max(concurrency.peak, concurrency.active);
+    try {
+      if (stubs.delegateSleepMs) await new Promise((r) => setTimeout(r, stubs.delegateSleepMs));
+      if (stubs.delegateFailTargets?.includes(target)) {
+        throw Object.assign(new Error(`stub failure for ${target}`), { code: "TASK_FAILED" });
+      }
+    } finally {
+      concurrency.active -= 1;
+    }
+    return {
+      target,
+      from: "alice",
+      text: `delegated:${target}`,
+      usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.001 },
+      aborted: false,
+      sessionFile: join(identity.employeeDir, "sessions", "gen-0001.jsonl"),
+      generation: 1,
+      compactions: 0,
+      elapsedMs: 1,
+      uiWarnings: [],
+    } satisfies DelegateResult;
+  };
   const factory = createRteamAgentExtension(identity, {
     operations: {
-      delegateEmployee: (async (_workspace: string, target: string, input: unknown, options: unknown) => {
-        calls.delegate.push({ target, input, options });
-        return {
-          target,
-          from: "alice",
-          text: `delegated:${target}`,
-          usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 3, cost: 0.001 },
-          aborted: false,
-          sessionFile: join(identity.employeeDir, "sessions", "gen-0001.jsonl"),
-          generation: 1,
-          compactions: 0,
-          elapsedMs: 1,
-          uiWarnings: [],
-        } satisfies DelegateResult;
+      delegateEmployee: delegateStub as never,
+      delegateMany: (async (
+        _workspace: string,
+        targets: readonly string[],
+        input: unknown,
+        options: unknown,
+      ) => {
+        const settled = await Promise.all(
+          targets.map(async (target) => {
+            try {
+              return { target, result: await delegateStub(_workspace, target, input, options) };
+            } catch (error) {
+              return {
+                target,
+                error: (error as Error).message,
+                ...((error as { code?: string }).code === undefined
+                  ? {}
+                  : { code: (error as { code?: string }).code }),
+              };
+            }
+          }),
+        );
+        return settled;
       }) as never,
       consultMany: (async (_workspace: string, targets: string[], input: unknown, options: unknown) => {
         calls.consult.push({ targets, input, options });
@@ -122,7 +173,7 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
   });
   factory(api);
   assert.ok(toolRef.value);
-  return { tool: toolRef.value, handlers, api, behavior, calls };
+  return { tool: toolRef.value, handlers, api, behavior, calls, concurrency };
 }
 
 function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
@@ -773,6 +824,158 @@ test("rteam tool consults a specific generation and rejects invalid indexes", as
       assert.match(rejected.content[0]?.text ?? "", /INVALID_INPUT/);
     }
     assert.equal(harness.calls.consult.length, 3);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate runs targets in parallel and reports partial failures", async () => {
+  const workspace = makeWorkspace("rteam-agent-parallel-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    recruitTestEmployee(workspace, "carol");
+    const harness = makeHarness(workspace.root, "alice", {
+      delegateSleepMs: 120,
+      delegateFailTargets: ["carol"],
+    });
+    const fake = makeContext("rpc", workspace.root);
+    // No `executionMode` hint: pi may schedule independent rteam calls in parallel.
+    assert.equal(harness.tool.executionMode, undefined);
+
+    const started = Date.now();
+    const result = await invoke(
+      harness,
+      { action: "delegate", target: ["bob", "carol", "bob"], task: "work" },
+      fake.context,
+    );
+    const elapsed = Date.now() - started;
+
+    // Three independent stubbed delegations overlapped (no concurrency limit).
+    assert.equal(harness.concurrency.peak, 3);
+    assert.ok(elapsed < 300, `expected parallel dispatch, took ${elapsed}ms`);
+
+    // Results keep the requested target order, successes survive the failure.
+    const details = result.details as {
+      ok: boolean;
+      result: Array<{ target: string; error?: string; result?: { text: string } }>;
+      errors?: Array<{ target: string; code?: string }>;
+    };
+    assert.deepEqual(details.result.map((entry) => entry.target), ["bob", "carol", "bob"]);
+    assert.equal(details.ok, false);
+    assert.equal(details.result[0]?.result?.text, "delegated:bob");
+    assert.match(String(details.result[1]?.error), /stub failure for carol/);
+    assert.equal(details.result[1]?.result, undefined);
+    assert.equal(details.result[2]?.result?.text, "delegated:bob");
+    assert.deepEqual(details.errors?.map((entry) => entry.target), ["carol"]);
+
+    // The tool call itself is an error, but the text keeps the successes.
+    assert.equal(result.isError, true);
+    assert.match(result.content[0]?.text ?? "", /delegated:bob/);
+    assert.match(result.content[0]?.text ?? "", /Delegation to carol failed \[TASK_FAILED\]/);
+
+    // Every target was dispatched with the caller as `from`.
+    assert.equal(harness.calls.delegate.length, 3);
+    for (const call of harness.calls.delegate) {
+      assert.equal((call.input as { from?: string }).from, "alice");
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate passes the delegation path and enforces cycle and depth limits", async () => {
+  const workspace = makeWorkspace("rteam-agent-chain-");
+  const previous = process.env.RTEAM_DELEGATION_CHAIN;
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    recruitTestEmployee(workspace, "carol");
+    recruitTestEmployee(workspace, "dave");
+
+    // Depth 1 (no ancestors): allowed, child gets ["alice"].
+    delete process.env.RTEAM_DELEGATION_CHAIN;
+    let harness = makeHarness(workspace.root, "alice");
+    let fake = makeContext("rpc", workspace.root);
+    const first = await invoke(harness, { action: "delegate", target: "bob", task: "x" }, fake.context);
+    assert.equal(first.isError, undefined, first.content[0]?.text);
+    assert.deepEqual((harness.calls.delegate[0]?.options as { delegationChain?: string[] }).delegationChain, ["alice"]);
+
+    // Depth 2: bob may delegate to carol, child gets ["alice","bob"].
+    process.env.RTEAM_DELEGATION_CHAIN = "alice";
+    harness = makeHarness(workspace.root, "bob");
+    fake = makeContext("rpc", workspace.root);
+    const second = await invoke(harness, { action: "delegate", target: "carol", task: "x" }, fake.context);
+    assert.equal(second.isError, undefined, second.content[0]?.text);
+    assert.deepEqual((harness.calls.delegate[0]?.options as { delegationChain?: string[] }).delegationChain, ["alice", "bob"]);
+
+    // Depth 3 cannot delegate any further (4th level).
+    process.env.RTEAM_DELEGATION_CHAIN = "alice,bob";
+    harness = makeHarness(workspace.root, "carol");
+    fake = makeContext("rpc", workspace.root);
+    const tooDeep = await invoke(harness, { action: "delegate", target: "dave", task: "x" }, fake.context);
+    assert.equal(tooDeep.isError, true);
+    assert.match(tooDeep.content[0]?.text ?? "", /DELEGATION_DEPTH_EXCEEDED/);
+    assert.equal(harness.calls.delegate.length, 0);
+
+    // A cycle back to an ancestor is rejected (at depth 2, so the depth limit is
+    // not what rejects it).
+    process.env.RTEAM_DELEGATION_CHAIN = "alice";
+    harness = makeHarness(workspace.root, "bob");
+    fake = makeContext("rpc", workspace.root);
+    const cycle = await invoke(harness, { action: "delegate", target: "alice", task: "x" }, fake.context);
+    assert.equal(cycle.isError, true);
+    assert.match(cycle.content[0]?.text ?? "", /DELEGATION_CYCLE/);
+    assert.equal(harness.calls.delegate.length, 0);
+
+    // A damaged chain fails closed instead of dropping entries.
+    process.env.RTEAM_DELEGATION_CHAIN = "alice,,bob";
+    harness = makeHarness(workspace.root, "carol");
+    fake = makeContext("rpc", workspace.root);
+    const damaged = await invoke(harness, { action: "delegate", target: "dave", task: "x" }, fake.context);
+    assert.equal(damaged.isError, true);
+    assert.match(damaged.content[0]?.text ?? "", /DELEGATION_CHAIN_INVALID/);
+    assert.equal(harness.calls.delegate.length, 0);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_DELEGATION_CHAIN;
+    else process.env.RTEAM_DELEGATION_CHAIN = previous;
+    workspace.cleanup();
+  }
+});
+
+test("management actions take the management lock timeout into account", async () => {
+  const workspace = makeWorkspace("rteam-agent-management-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const updated = await invoke(
+      harness,
+      { action: "update", target: "bob", description: "from tool", lockTimeoutSeconds: 5 },
+      fake.context,
+    );
+    assert.equal(updated.isError, undefined, updated.content[0]?.text);
+    assert.equal(loadEmployee(workspace.root, "bob").metadata.description, "from tool");
+
+    const recruited = await invoke(
+      harness,
+      { action: "recruit", target: "carol", lockTimeoutSeconds: 5 },
+      fake.context,
+    );
+    assert.equal(recruited.isError, undefined, recruited.content[0]?.text);
+    assert.equal(loadEmployee(workspace.root, "carol").metadata.name, "carol");
+
+    const fired = await invoke(harness, { action: "fire", target: "carol" }, fake.context);
+    assert.equal(fired.isError, undefined, fired.content[0]?.text);
+    assert.equal(loadEmployee(workspace.root, "carol").metadata.active, false);
+
+    // A non-purge fire on a missing employee still reports a clean error.
+    const missing = await invoke(harness, { action: "fire", target: "ghost" }, fake.context);
+    assert.equal(missing.isError, true);
+    assert.match(missing.content[0]?.text ?? "", /EMPLOYEE_NOT_FOUND/);
   } finally {
     workspace.cleanup();
   }

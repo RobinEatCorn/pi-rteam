@@ -7,12 +7,12 @@ import { findCompanyRoot, initCompany } from "./company.js";
 import { runDoctor as runDoctorChecks } from "./doctor.js";
 import { getEmployeeDetails, getEmployeeHistory, listEmployees } from "./employee.js";
 import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
-import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
+import { parseModelSpec } from "./operations.js";
 import { parsePermissionAssignment } from "./permissions.js";
-import { recruitEmployee } from "./scaffold.js";
+import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, updateEmployeeLocked, } from "./management.js";
 import { formatConfiguredModel, formatConfiguredThinking, parseThinkingLevel, readConfiguredBehavior, } from "./thinking.js";
 import { chatEmployee } from "./chat.js";
-import { compactEmployee, consultMany, delegateEmployee, getEmployeeStatus, } from "./runtime.js";
+import { compactEmployee, consultMany, delegateMany, getEmployeeStatus, } from "./runtime.js";
 const VERSION = "0.1.0";
 const GLOBAL_OPTIONS = {
     help: { type: "boolean" },
@@ -200,6 +200,7 @@ Options:
   --skill <dir>                 Install a skill directory containing SKILL.md
   --agents <file>               Use a custom AGENTS.md
   --global-agent-dir <dir>      Credentials source (default: ~/.pi/agent)
+  --lock-timeout <seconds>      Maximum time to wait for the company lock (default: 30)
   --json`;
 function parsePermissions(assignments) {
     if (!assignments || assignments.length === 0)
@@ -228,7 +229,7 @@ function toolPatchFromValues(values) {
         ...(extensions === undefined ? {} : { extensions }),
     };
 }
-function runRecruit(args) {
+async function runRecruit(args) {
     const parsed = parseCommand(args, {
         description: { type: "string" },
         model: { type: "string" },
@@ -240,6 +241,7 @@ function runRecruit(args) {
         skill: { type: "string", multiple: true },
         agents: { type: "string" },
         "global-agent-dir": { type: "string" },
+        "lock-timeout": { type: "string" },
     }, RECRUIT_USAGE);
     if (parsed.values.help) {
         process.stdout.write(`${RECRUIT_USAGE}\n`);
@@ -265,9 +267,11 @@ function runRecruit(args) {
         ...(skills === undefined ? {} : { skills }),
         ...(agentsFile === undefined ? {} : { agentsMd: readFileSync(resolve(agentsFile), "utf8") }),
     };
-    const result = recruitEmployee(input, {
+    const result = await recruitEmployeeLocked(input, {
         workspaceRoot: companyRootFromCwd(),
         ...(globalAgentDir === undefined ? {} : { globalAgentDir: resolve(globalAgentDir) }),
+        lockTimeoutMs: parseManagementLockTimeout(parsed),
+        onWait: lockWaitNotice("company"),
     });
     if (parsed.values.json) {
         printJson(result);
@@ -299,6 +303,7 @@ Options:
   --agents <file>               Replace AGENTS.md
   --skill <dir>                 Install a skill directory
   --remove-skill <name>         Remove a skill
+  --lock-timeout <seconds>      Maximum time to wait for the employee lock (default: 30)
   --json`;
 function parseSettingAssignments(assignments) {
     if (!assignments || assignments.length === 0)
@@ -332,7 +337,7 @@ function parseSettingAssignments(assignments) {
     }
     return result;
 }
-function runUpdate(args) {
+async function runUpdate(args) {
     const parsed = parseCommand(args, {
         description: { type: "string" },
         model: { type: "string" },
@@ -347,6 +352,7 @@ function runUpdate(args) {
         agents: { type: "string" },
         skill: { type: "string", multiple: true },
         "remove-skill": { type: "string", multiple: true },
+        "lock-timeout": { type: "string" },
     }, UPDATE_USAGE);
     if (parsed.values.help) {
         process.stdout.write(`${UPDATE_USAGE}\n`);
@@ -388,7 +394,10 @@ function runUpdate(args) {
                 },
             }),
     };
-    const result = updateEmployee(companyRootFromCwd(), name, input);
+    const result = await updateEmployeeLocked(companyRootFromCwd(), name, input, {
+        lockTimeoutMs: parseManagementLockTimeout(parsed),
+        onWait: lockWaitNotice(name),
+    });
     if (parsed.values.json) {
         printJson(result);
     }
@@ -405,19 +414,32 @@ function runUpdate(args) {
     return 0;
 }
 function fireUsage() {
-    return "Usage: rteam fire <name> [--purge --yes] [--json]";
+    return `Usage: rteam fire <name> [--purge --yes] [--lock-timeout <seconds>] [--json]
+
+Options:
+  --purge                      Delete the employee directory and sessions
+  --yes                        Required confirmation for --purge
+  --lock-timeout <seconds>     Maximum time to wait for the locks (default: 30)
+  --json`;
 }
-function runFire(args) {
-    const parsed = parseCommand(args, { purge: { type: "boolean" }, yes: { type: "boolean" } }, fireUsage());
+async function runFire(args) {
+    const parsed = parseCommand(args, {
+        purge: { type: "boolean" },
+        yes: { type: "boolean" },
+        "lock-timeout": { type: "string" },
+    }, fireUsage());
     if (parsed.values.help) {
         process.stdout.write(`${fireUsage()}\n`);
         return 0;
     }
     const name = requiredPositional(parsed.positionals, 0, "employee name", fireUsage());
     assertNoExtraPositionals(parsed.positionals, 1, fireUsage());
-    const result = fireEmployee(companyRootFromCwd(), name, {
+    const result = await fireEmployeeLocked(companyRootFromCwd(), name, {
         ...(parsed.values.purge === true ? { purge: true } : {}),
         ...(parsed.values.yes === true ? { confirmPurge: true } : {}),
+    }, {
+        lockTimeoutMs: parseManagementLockTimeout(parsed),
+        onWait: lockWaitNotice(name),
     });
     if (parsed.values.json) {
         printJson(result);
@@ -438,6 +460,14 @@ function parseTimeoutSeconds(value, fallbackMs = 600_000) {
         usageError(`Timeout must be a positive number of seconds: ${value}`);
     }
     return Math.round(seconds * 1000);
+}
+/**
+ * Management operations wait for the company/employee locks for 30 s by default
+ * and fail with `LOCK_TIMEOUT` after that; they never queue forever behind a
+ * long task.
+ */
+function parseManagementLockTimeout(parsed) {
+    return parseTimeoutSeconds(getString(parsed.values, "lock-timeout"), DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS);
 }
 function parsePositiveInteger(value, fallback, label) {
     if (value === undefined)
@@ -491,6 +521,9 @@ function formatUsage(usage) {
 }
 const DELEGATE_USAGE = `Usage: rteam delegate <name...> --task <text> [options]
 
+Targets run in parallel with no concurrency limit; repeated targets queue on that
+employee's lock. Results print in the order the targets are named.
+
 Options:
   --task <text>            Task to hand to the target employee (required)
   --from <name>            Caller identity shown to the target (default: human)
@@ -529,33 +562,32 @@ async function runDelegate(args) {
     const expectedOutput = getString(parsed.values, "expected");
     const trust = trustRunnerOptions(parsed);
     const root = companyRootFromCwd();
-    const results = [];
+    // Every target starts at once; there is no concurrency limit. The employee
+    // FIFO lock still serializes repeated targets, and results keep input order.
+    const results = await delegateMany(root, targets, {
+        task,
+        from,
+        ...(expectedOutput === undefined ? {} : { expectedOutput }),
+    }, {
+        timeoutMs,
+        maxRestarts,
+        ...trust,
+        ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
+        onWait: lockWaitNotice(targets.length === 1 ? targets[0] : "employee"),
+    });
     let failed = false;
-    for (const target of targets) {
-        try {
-            const result = await delegateEmployee(root, target, {
-                task,
-                from,
-                ...(expectedOutput === undefined ? {} : { expectedOutput }),
-            }, {
-                timeoutMs,
-                maxRestarts,
-                ...trust,
-                ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
-                onWait: lockWaitNotice(target),
-            });
-            results.push({ target, result });
-            if (!parsed.values.json) {
-                process.stdout.write(`--- ${target} (generation ${result.generation}) ---\n${result.text}\n`);
-                process.stdout.write(`usage: ${formatUsage(result.usage)}\n`);
-                for (const warning of result.uiWarnings)
-                    process.stderr.write(`rteam: ui: ${warning}\n`);
-            }
-        }
-        catch (error) {
+    for (const entry of results) {
+        if (entry.error !== undefined) {
             failed = true;
-            results.push({ target, error: asErrorMessage(error) });
-            process.stderr.write(`rteam: ${target}: ${asErrorMessage(error)}\n`);
+            process.stderr.write(`rteam: ${entry.target}: ${entry.error}\n`);
+            continue;
+        }
+        const result = entry.result;
+        if (!parsed.values.json) {
+            process.stdout.write(`--- ${entry.target} (generation ${result.generation}) ---\n${result.text}\n`);
+            process.stdout.write(`usage: ${formatUsage(result.usage)}\n`);
+            for (const warning of result.uiWarnings)
+                process.stderr.write(`rteam: ui: ${warning}\n`);
         }
     }
     if (parsed.values.json)

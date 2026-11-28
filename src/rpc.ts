@@ -169,6 +169,14 @@ export interface RpcProcessOptions {
    * tools at runtime stay usable.
    */
   trustedTools?: { excludeTools: readonly string[] };
+  /**
+   * Ancestor employees that led to this run (`RTEAM_DELEGATION_CHAIN`).
+   *
+   * Always written explicitly, including as an empty string: the variable must
+   * never be inherited from the parent process, or a `status`/`chat`/`consult`
+   * launch could silently carry an unrelated chain.
+   */
+  delegationChain?: readonly string[];
   commandTimeoutMs?: number;
   onStderr?: (chunk: string) => void;
   onEvent?: (event: RpcEventRecord) => void;
@@ -305,6 +313,7 @@ export class RpcProcess {
       RTEAM_HANDOFF_PATH: join(this.employeeDir, "sessions", "handoff.json"),
       // Always explicit: never inherit a stale value from the parent process.
       RTEAM_APPLY_BEHAVIOR: options.applyBehavior === false ? "0" : "1",
+      RTEAM_DELEGATION_CHAIN: (options.delegationChain ?? []).join(","),
     };
 
     try {

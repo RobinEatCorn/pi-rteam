@@ -140,6 +140,14 @@ export interface RpcProcessOptions {
     trustedTools?: {
         excludeTools: readonly string[];
     };
+    /**
+     * Ancestor employees that led to this run (`RTEAM_DELEGATION_CHAIN`).
+     *
+     * Always written explicitly, including as an empty string: the variable must
+     * never be inherited from the parent process, or a `status`/`chat`/`consult`
+     * launch could silently carry an unrelated chain.
+     */
+    delegationChain?: readonly string[];
     commandTimeoutMs?: number;
     onStderr?: (chunk: string) => void;
     onEvent?: (event: RpcEventRecord) => void;
