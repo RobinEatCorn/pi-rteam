@@ -94,6 +94,57 @@ workspace, and lock directory writability. It exits `1` on installation errors
 and `0` when only warnings remain. `rteam doctor --json` is available for
 scripts.
 
+### Upgrade
+
+For the npm package:
+
+```bash
+npm install -g rteam@latest
+rteam --version
+rteam doctor
+```
+
+For a Git or tarball install, uninstall the old package and install the new
+artifact from the same source:
+
+```bash
+npm uninstall -g rteam
+npm install -g git+https://github.com/RobinEatCorn/pi-rteam.git
+rteam doctor
+```
+
+Upgrading the CLI does not rewrite existing `.rteam/` companies or employee
+sessions. A source checkout only needs `git pull`, `npm install` when
+dependencies change, `npm run compile`, and `npm link` if it was linked.
+
+### Uninstall
+
+```bash
+npm uninstall -g rteam
+```
+
+This removes the CLI only. Existing `.rteam/` workspaces, employee profiles,
+sessions, and `~/.pi/agent` credentials are left untouched. Remove a workspace's
+`.rteam/` directory manually if you no longer need its history.
+
+### Troubleshooting
+
+Run `rteam doctor` first; it names the failing component:
+
+| Symptom | Action |
+|---|---|
+| `Node.js ... older than the required >= 20` | Install Node.js 20 or newer. |
+| `pi command` error / `pi` not found | Install pi >= 1.7.0, add it to `PATH`, or set `RTEAM_PI_BIN=/absolute/path/to/pi`. |
+| `pi version` error | Upgrade pi to 1.7.0 or newer. |
+| `dist CLI` error | Reinstall rteam, or in a source checkout run `npm run compile` and commit `dist/`. |
+| `auth.json` / `models.json` warning | Configure pi credentials/models, or set `RTEAM_GLOBAL_AGENT_DIR`. |
+| `Workspace` warning | Run `rteam init` in the workspace root. |
+| `Lock directory` error | Make `.rteam/` writable by the user running rteam. |
+| `rteam: command not found` | Ensure the npm global `bin` directory is on `PATH` (see `npm prefix -g`). |
+
+If a Git URL install misbehaves, use the release tarball instead. Do not use
+`pi install` for the rteam CLI; it does not install npm `bin` entries.
+
 For a deterministic local check that does not call a model:
 
 ```bash

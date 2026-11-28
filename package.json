@@ -40,6 +40,22 @@
   "engines": {
     "node": ">=20"
   },
+  "keywords": [
+    "pi",
+    "pi-coding-agent",
+    "multi-agent",
+    "agent",
+    "cli",
+    "ai"
+  ],
+  "homepage": "https://github.com/RobinEatCorn/pi-rteam#readme",
+  "bugs": {
+    "url": "https://github.com/RobinEatCorn/pi-rteam/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RobinEatCorn/pi-rteam.git"
+  },
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.11",
