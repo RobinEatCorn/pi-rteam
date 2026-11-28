@@ -14,6 +14,7 @@ import {
   consultMany,
   delegateEmployee,
   getEmployeeStatus,
+  resolveConsultGeneration,
   snapshotSession,
 } from "../src/runtime.js";
 import { loadEmployee } from "../src/employee.js";
@@ -553,6 +554,270 @@ test("codemode stays out of the launch tools for legacy employees and after --to
     assert.equal(starts.length, 2);
     for (const entry of starts) {
       assert.equal(launchedTools(entry).includes("codemode"), false);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Consult generation selection
+// ---------------------------------------------------------------------------
+
+function appendSessionEntry(file: string, id: string, text: string): void {
+  const entry = {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: new Date().toISOString(),
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  writeFileSync(file, `${readFileSync(file, "utf8")}${JSON.stringify(entry)}\n`, "utf8");
+}
+
+/** Build gen 1 -> gen 2 for `alice` using a real compact via delegate. */
+async function compactAliceToGen2(workspace: ReturnType<typeof makeWorkspace>, marker = "GEN1-ONLY-MARKER") {
+  const recruited = recruitTestEmployee(workspace);
+  addSessionEntries(workspace.root, recruited.sessionFile);
+  const userLine = {
+    type: "message",
+    id: "gen1-marker",
+    parentId: "a1",
+    timestamp: "2026-01-01T00:00:04.000Z",
+    message: { role: "user", content: [{ type: "text", text: marker }] },
+  };
+  writeFileSync(recruited.sessionFile, `${readFileSync(recruited.sessionFile, "utf8")}${JSON.stringify(userLine)}\n`, "utf8");
+  const log = join(workspace.root, "compact-for-generation.log");
+  await delegateEmployee(
+    workspace.root,
+    "alice",
+    { task: "compact please" },
+    {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(log, { FAKE_PI_REPLY: "COMPACTED", FAKE_PI_WRITE_COMPACT_REQUEST: "1" }),
+      timeoutMs: 5_000,
+    },
+  );
+  const employee = loadEmployee(workspace.root, "alice");
+  assert.equal(employee.metadata.generation.current, 2);
+  // Post-compact markers: each exists in exactly one generation, so a snapshot
+  // proves which file pi was pointed at.
+  appendSessionEntry(join(employee.employeeDir, "sessions", "gen-0001.jsonl"), "gen1-archive-marker", "GEN1-ARCHIVED-AFTER-COMPACT");
+  appendSessionEntry(employee.currentGenerationPath, "gen2-only-marker", "GEN2-ONLY-MARKER");
+  assert.deepEqual(
+    employee.metadata.generation.generations.map((entry) => [entry.index, entry.status]),
+    [[1, "archived"], [2, "current"]],
+  );
+  return employee;
+}
+
+test("consult defaults to the current generation and reports it", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const employee = await compactAliceToGen2(workspace);
+    const log = join(workspace.root, "consult-current.log");
+    const result = await consultEmployee(
+      workspace.root,
+      "alice",
+      { question: "what now?" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_REPLY: "CUR-OK", FAKE_PI_ECHO_SESSION: "1" }),
+        timeoutMs: 5_000,
+      },
+    );
+    assert.equal(result.generation, 2);
+    const start = readLog(log).find((entry) => entry.event === "start");
+    assert.match(String(start?.sessionText), /GEN2-ONLY-MARKER/);
+    assert.equal(String(start?.sessionText).includes("GEN1-ARCHIVED-AFTER-COMPACT"), false);
+    // The current generation file is untouched.
+    assert.equal(employee.currentGenerationPath, join(employee.employeeDir, "sessions", "gen-0002.jsonl"));
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("consult reads an explicit archived generation, not the current one", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const employee = await compactAliceToGen2(workspace);
+    const gen1 = join(employee.employeeDir, "sessions", "gen-0001.jsonl");
+    const beforeHash = createHash("sha256").update(readFileSync(gen1)).digest("hex");
+    const beforeMtime = statSync(gen1).mtimeMs;
+    const currentHash = createHash("sha256").update(readFileSync(employee.currentGenerationPath)).digest("hex");
+
+    const log = join(workspace.root, "consult-gen1.log");
+    const result = await consultEmployee(
+      workspace.root,
+      "alice",
+      { question: "what did we say?", from: "alice", generation: 1 },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_REPLY: "GEN1-OK", FAKE_PI_ECHO_SESSION: "1" }),
+        timeoutMs: 5_000,
+      },
+    );
+    assert.equal(result.generation, 1);
+    assert.equal(result.from, "alice");
+    assert.equal(result.text, "GEN1-OK");
+    const start = readLog(log).find((entry) => entry.event === "start");
+    const sessionText = String(start?.sessionText);
+    assert.match(sessionText, /GEN1-ARCHIVED-AFTER-COMPACT/);
+    // gen-0002's post-compact marker must not leak into the gen-1 snapshot.
+    assert.equal(sessionText.includes("GEN2-ONLY-MARKER"), false);
+
+    // Read-only: neither the archived source nor the current generation changed.
+    assert.equal(createHash("sha256").update(readFileSync(gen1)).digest("hex"), beforeHash);
+    assert.equal(statSync(gen1).mtimeMs, beforeMtime);
+    assert.equal(createHash("sha256").update(readFileSync(employee.currentGenerationPath)).digest("hex"), currentHash);
+    assert.match(String(start?.session), /rteam-consult-/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("consult generation 2 equals the default (current) snapshot", async () => {
+  const workspace = makeWorkspace();
+  try {
+    await compactAliceToGen2(workspace);
+    const log = join(workspace.root, "consult-gen2.log");
+    const result = await consultEmployee(
+      workspace.root,
+      "alice",
+      { question: "current state?", generation: 2 },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_REPLY: "GEN2-OK", FAKE_PI_ECHO_SESSION: "1" }),
+        timeoutMs: 5_000,
+      },
+    );
+    assert.equal(result.generation, 2);
+    const start = readLog(log).find((entry) => entry.event === "start");
+    assert.match(String(start?.sessionText), /GEN2-ONLY-MARKER/);
+    assert.equal(String(start?.sessionText).includes("GEN1-ARCHIVED-AFTER-COMPACT"), false);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("consult rejects invalid, missing, and broken generations without falling back", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const employee = await compactAliceToGen2(workspace);
+    const options = {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(join(workspace.root, "consult-errors.log"), { FAKE_PI_REPLY: "NOPE" }),
+      timeoutMs: 5_000,
+    };
+
+    for (const generation of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(
+        () => consultEmployee(workspace.root, "alice", { question: "q", generation }, options),
+        (error) => isRteamError(error) && error.code === "INVALID_INPUT",
+        `generation ${String(generation)} must be rejected`,
+      );
+    }
+
+    await assert.rejects(
+      () => consultEmployee(workspace.root, "alice", { question: "q", generation: 9 }, options),
+      (error) => isRteamError(error) && error.code === "GENERATION_MISSING" && /generation 9/.test(error.message),
+    );
+
+    // Missing archived file: hard error, no fallback to the current generation.
+    const gen1 = join(employee.employeeDir, "sessions", "gen-0001.jsonl");
+    const saved = readFileSync(gen1);
+    rmSync(gen1);
+    try {
+      await assert.rejects(
+        () => consultEmployee(workspace.root, "alice", { question: "q", generation: 1 }, options),
+        (error) => isRteamError(error) && error.code === "GENERATION_MISSING" && /missing/.test(error.message),
+      );
+    } finally {
+      writeFileSync(gen1, saved);
+    }
+
+    // Corrupt archived file: GENERATION_INVALID.
+    writeFileSync(gen1, `${saved.toString("utf8")}{"type":"message","id":"torn"\n`, "utf8");
+    try {
+      await assert.rejects(
+        () => consultEmployee(workspace.root, "alice", { question: "q", generation: 1 }, options),
+        (error) => isRteamError(error) && error.code === "GENERATION_INVALID",
+      );
+    } finally {
+      writeFileSync(gen1, saved);
+    }
+
+    // Sanity: the restored file is consultable again (no sticky state).
+    const ok = await consultEmployee(workspace.root, "alice", { question: "q", generation: 1 }, options);
+    assert.equal(ok.generation, 1);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("consultMany applies the same generation index per target and isolates failures", async () => {
+  const workspace = makeWorkspace();
+  try {
+    await compactAliceToGen2(workspace);
+    // bob has only generation 1, so generation 2 does not exist for him.
+    recruitTestEmployee(workspace, "bob");
+    const log = join(workspace.root, "consult-many-gen.log");
+    const results = await consultMany(
+      workspace.root,
+      ["alice", "bob"],
+      { question: "state?", generation: 2 },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_REPLY: "MANY-GEN-OK" }),
+        timeoutMs: 5_000,
+        concurrency: 2,
+      },
+    );
+    const alice = results.find((entry) => entry.target === "alice");
+    const bob = results.find((entry) => entry.target === "bob");
+    assert.equal(alice?.result?.generation, 2);
+    assert.equal(alice?.result?.text, "MANY-GEN-OK");
+    assert.match(bob?.error ?? "", /generation 2 does not exist/);
+
+    // generation 1 works for both targets.
+    const both = await consultMany(
+      workspace.root,
+      ["alice", "bob"],
+      { question: "state?", generation: 1 },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(join(workspace.root, "consult-many-gen1.log"), { FAKE_PI_REPLY: "GEN1-OK" }),
+        timeoutMs: 5_000,
+        concurrency: 2,
+      },
+    );
+    assert.deepEqual(both.map((entry) => entry.result?.generation), [1, 1]);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("resolveConsultGeneration only resolves metadata-recorded generation files", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const employee = await compactAliceToGen2(workspace);
+    const current = resolveConsultGeneration(employee, undefined);
+    assert.deepEqual(current, { index: 2, sourcePath: employee.currentGenerationPath });
+    const gen1 = resolveConsultGeneration(employee, 1);
+    assert.equal(gen1.index, 1);
+    assert.equal(gen1.sourcePath, join(employee.employeeDir, "sessions", "gen-0001.jsonl"));
+    // Only index selectors exist: a path-shaped value never reaches the resolver.
+    for (const value of ["sessions/gen-0001.jsonl", "../gen-0001.jsonl", "/etc/passwd", 1.0000001]) {
+      assert.throws(
+        () => resolveConsultGeneration(employee, value as never),
+        (error) => isRteamError(error) && error.code === "INVALID_INPUT",
+      );
+    }
+    for (const index of [0, -1, 3]) {
+      assert.throws(
+        () => resolveConsultGeneration(employee, index),
+        (error) => isRteamError(error) && (error.code === "INVALID_INPUT" || error.code === "GENERATION_MISSING"),
+      );
     }
   } finally {
     workspace.cleanup();

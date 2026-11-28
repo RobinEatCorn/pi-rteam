@@ -689,3 +689,92 @@ stays inactive when not listed, and a model-issued codemode script can call
 Boundaries: codemode widens capability (scripts reach every active tool, including
 `rteam`); permissions and the allowlist remain the boundary. Denying codemode
 prints a `tool-conflict` warning because `settings.defaultTools` still lists it.
+
+## 11. Consult generation
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-consult-generation.md`. Report: `plan/rteam-consult-generation-report.md`.
+
+Scope: `rteam consult <target...> --question <q> [--generation <n>]` and the
+employee-side `rteam` tool `consult` action accept an optional 1-based generation
+index. Omitted = the target's current generation (previous behaviour). The
+selector is an index only — no `--session`, path, or `file:` form. A generation
+that is not recorded, missing on disk, or not a valid session is a hard error;
+rteam never falls back to the current generation. Old generations contribute
+messages only: the employee's current model/thinking/tools/system prompt stay
+authoritative, and no ancestor chain is merged.
+
+### 11.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 161/161 | +10 over the codemode baseline of 151 (runtime 6, CLI 3, agent tool 1) |
+| `npm run compile` | ✅ | `dist/**` regenerated |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end suite |
+
+Covered by the suite:
+
+- `test/runtime.test.ts`:
+  - default consult reports the current generation (`result.generation === 2`
+    after one compaction) and the snapshot carries the current generation's
+    post-compact marker, not the archived one;
+  - `generation: 1` reads the archived file: the snapshot contains
+    `GEN1-ARCHIVED-AFTER-COMPACT` and **not** `GEN2-ONLY-MARKER`; both the
+    archived source and the current file keep their sha256 and mtime;
+  - `generation: 2` matches the default;
+  - `0`, `-1`, `1.5`, `NaN`, `Infinity` → `INVALID_INPUT`; index 9 →
+    `GENERATION_MISSING` with the request in the message; deleted file →
+    `GENERATION_MISSING`; corrupt file → `GENERATION_INVALID`; the restored file
+    is consultable again (no sticky state);
+  - `consultMany` applies the same index per target: `generation: 2` succeeds for
+    the compacted employee and fails for the single-generation employee, while
+    `generation: 1` succeeds for both;
+  - `resolveConsultGeneration` resolves only metadata-recorded files (the source
+    is always that employee's `sessions/gen-XXXX.jsonl`); path-shaped values
+    (`sessions/gen-0001.jsonl`, `../gen-0001.jsonl`, `/etc/passwd`,
+    `1.0000001`) are rejected with `INVALID_INPUT`.
+- `test/cli-consult-generation.test.ts`:
+  - `--json` reports `generation` 2 by default, 1 and 2 when explicit, and the
+    snapshot log proves which file was read;
+  - human output renders `--- alice (generation 1) ---` plus `usage:`;
+  - `--generation 0` / `1.5` / `abc` → exit 2 with
+    `Generation must be a positive integer`; a dash-prefixed value is rejected by
+    the parser (exit 2); index 9 → exit 1 with
+    `<target>: ... generation 9 does not exist`;
+  - `--session`, `--path`, `--file` remain unknown options (exit 2);
+  - multi-target: `alice` answers from generation 2 while `bob` fails with a
+    readable error (exit 1), and generation 1 succeeds for both.
+- `test/agent-extension.test.ts`: schema declares
+  `generation: {type: "integer", minimum: 1}` with `additionalProperties: false`
+  and no `session`/`path`; a valid integer is passed through as
+  `input.generation`; omitting it sends no `generation` key; the result text
+  carries `[generation N; ...]` and `details.result[].result.generation` matches;
+  self-consult of an own generation is allowed; `0`, `-1`, `1.5`, `"2"`, `null`
+  are rejected with `INVALID_INPUT` before any operation runs.
+- Existing consult tests (snapshot isolation, concurrency, permission gating)
+  still pass unchanged.
+
+### 11.2 Manual acceptance matrix (⏳ pending)
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | `rteam consult alice --generation 1` answers from an archived generation in a real terminal | ⏳ pending | Compact an employee twice, then consult older generations and compare answers |
+| 2 | Human output shows `(generation N)` for each target | ⏳ pending | Run a multi-target consult and read the headers |
+| 3 | Employee-side tool self-consult of an ancestor works in a real chat/delegate | ⏳ pending | Ask an employee to `consult` itself with `generation: 1` |
+| 4 | A missing/broken generation fails loudly in a real terminal | ⏳ pending | Delete an archived session, consult it, confirm the error text |
+| 5 | Old generation does not restore historical model/thinking/tools | ⏳ pending | Consult an old generation of an employee whose model changed; confirm the current model is used |
+
+Boundaries: reading an old generation can surface context that compaction
+removed; the existing `consult` permission is the only gate. Multi-target
+`--generation N` is per-target, not all-or-nothing.

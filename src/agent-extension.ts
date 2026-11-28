@@ -180,6 +180,7 @@ const RTEAM_TOOL_SCHEMA: Record<string, unknown> = {
     task: { type: "string" },
     expectedOutput: { type: "string" },
     question: { type: "string" },
+    generation: { type: "integer", minimum: 1 },
     description: { type: "string" },
     agentsMd: { type: "string" },
     model: { type: "string" },
@@ -233,6 +234,18 @@ function numberParam(params: Record<string, unknown>, field: string): number | u
   if (value === undefined) return undefined;
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new RteamError("INVALID_INPUT", `${field} must be a finite number`);
+  }
+  return value;
+}
+
+function positiveIntegerParam(
+  params: Record<string, unknown>,
+  field: string,
+): number | undefined {
+  const value = params[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new RteamError("INVALID_INPUT", `${field} must be a positive integer`);
   }
   return value;
 }
@@ -337,7 +350,9 @@ function formatConsult(results: ConsultManyResult[]): string {
     .map((entry) => {
       if (entry.error) return `${entry.target}: ERROR: ${entry.error}`;
       const result = entry.result;
-      return `${entry.target}: ${result?.text ?? "(no answer)"}${result ? `\n[${formatUsage(result)}]` : ""}`;
+      return `${entry.target}: ${result?.text ?? "(no answer)"}${
+        result ? `\n[generation ${result.generation}; ${formatUsage(result)}]` : ""
+      }`;
     })
     .join("\n\n");
 }
@@ -799,10 +814,11 @@ export function createRteamAgentExtension(
       if (concurrency !== undefined && (!Number.isSafeInteger(concurrency) || concurrency < 1)) {
         throw new RteamError("INVALID_INPUT", "concurrency must be a positive integer");
       }
+      const generation = positiveIntegerParam(params, "generation");
       const results = await operations.consultMany(
         identity.workspaceRoot,
         targets,
-        { question, from: identity.employee },
+        { question, from: identity.employee, ...(generation === undefined ? {} : { generation }) },
         {
           ...runnerOptions(params, signal),
           ...(concurrency === undefined ? {} : { concurrency }),

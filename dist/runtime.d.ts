@@ -1,4 +1,4 @@
-import { type LockOwner } from "./types.js";
+import { type LoadedEmployee, type LockOwner } from "./types.js";
 import { type BuiltGeneration } from "./generation-builder.js";
 import { type RpcCompactionResult, type RpcSessionStats, type RpcUsage } from "./rpc.js";
 export interface TaskRunnerOptions {
@@ -38,10 +38,18 @@ export interface DelegateResult {
 export interface ConsultInput {
     question: string;
     from?: string;
+    /**
+     * 1-based generation index to consult. Omitted = the target's current
+     * generation. Only indexes recorded in the employee metadata are accepted;
+     * arbitrary session paths are never allowed.
+     */
+    generation?: number;
 }
 export interface ConsultResult {
     target: string;
     from: string;
+    /** Actual generation index whose snapshot was consulted (always present). */
+    generation: number;
     text: string;
     usage: RpcUsage;
     stopReason?: string;
@@ -98,6 +106,20 @@ export declare function delegateEmployee(workspaceRoot: string, targetName: stri
 export declare function snapshotSession(source: string): {
     directory: string;
     file: string;
+};
+/**
+ * Resolve which generation a consult reads.
+ *
+ * `requested === undefined` keeps the historical behaviour (the target's current
+ * generation). An explicit index must be a safe positive integer recorded in the
+ * employee metadata and must still resolve to a present, parseable session file:
+ * anything else is a hard error, never a silent fallback to the current
+ * generation. Only metadata-recorded paths are used, so no caller can supply an
+ * arbitrary path (`record.file` is validated to be under `sessions/`).
+ */
+export declare function resolveConsultGeneration(employee: LoadedEmployee, requested: number | undefined): {
+    index: number;
+    sourcePath: string;
 };
 export declare function consultEmployee(workspaceRoot: string, targetName: string, input: ConsultInput, options?: TaskRunnerOptions): Promise<ConsultResult>;
 export declare function consultMany(workspaceRoot: string, targetNames: readonly string[], input: ConsultInput, options?: TaskRunnerOptions & {

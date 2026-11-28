@@ -514,6 +514,16 @@ function parsePositiveInteger(value: string | undefined, fallback: number, label
   return number;
 }
 
+/** Parse an optional positive integer; `undefined` stays `undefined`. */
+function parseOptionalPositiveInteger(value: string | undefined, label: string): number | undefined {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1) {
+    usageError(`${label} must be a positive integer: ${value}`);
+  }
+  return number;
+}
+
 function parseRestartLimit(value: string | undefined, fallback: number): number {
   if (value === undefined) return fallback;
   const number = Number(value);
@@ -620,6 +630,7 @@ const CONSULT_USAGE = `Usage: rteam consult <name...> --question <text> [options
 Options:
   --question <text>        Question for the target employee (required)
   --from <name>            Caller identity shown to the target (default: human)
+  --generation <n>         1-based generation to read (default: current generation)
   --concurrency <n>        Parallel consultations (default: 4)
   --timeout <seconds>      Run timeout per target (default: 600)
   --json`;
@@ -630,6 +641,7 @@ async function runConsult(args: string[]): Promise<number> {
     {
       question: { type: "string" },
       from: { type: "string" },
+      generation: { type: "string" },
       concurrency: { type: "string" },
       timeout: { type: "string" },
     },
@@ -648,11 +660,12 @@ async function runConsult(args: string[]): Promise<number> {
   const concurrency = parsePositiveInteger(getString(parsed.values, "concurrency"), 4, "Concurrency");
   const timeoutMs = parseTimeoutSeconds(getString(parsed.values, "timeout"));
   const from = getString(parsed.values, "from") ?? "human";
+  const generation = parseOptionalPositiveInteger(getString(parsed.values, "generation"), "Generation");
   const root = companyRootFromCwd();
   const results: ConsultManyResult[] = await consultMany(
     root,
     targets,
-    { question, from },
+    { question, from, ...(generation === undefined ? {} : { generation }) },
     { timeoutMs, concurrency },
   );
   let failed = false;
@@ -661,7 +674,7 @@ async function runConsult(args: string[]): Promise<number> {
       failed = true;
       process.stderr.write(`rteam: ${entry.target}: ${entry.error}\n`);
     } else if (entry.result && !parsed.values.json) {
-      process.stdout.write(`--- ${entry.target} ---\n${entry.result.text}\n`);
+      process.stdout.write(`--- ${entry.target} (generation ${entry.result.generation}) ---\n${entry.result.text}\n`);
       process.stdout.write(`usage: ${formatUsage(entry.result.usage)}\n`);
       for (const warning of entry.result.uiWarnings) process.stderr.write(`rteam: ui: ${warning}\n`);
     }

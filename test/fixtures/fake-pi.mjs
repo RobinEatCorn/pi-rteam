@@ -113,6 +113,11 @@ log({
   rteamHandoff: process.env.RTEAM_HANDOFF_PATH,
   applyBehavior: process.env.RTEAM_APPLY_BEHAVIOR,
   handoff: handoffPath(),
+  // Opt-in: echo the session file that pi was told to load, so tests can prove
+  // which generation was handed to the model.
+  ...(process.env.FAKE_PI_ECHO_SESSION === "1" && session && fs.existsSync(session)
+    ? { sessionText: fs.readFileSync(session, "utf8") }
+    : {}),
 });
 process.on("exit", () => log({ event: "process-exit", mode, session }));
 

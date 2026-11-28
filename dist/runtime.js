@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {} from "./types.js";
 import { RteamError, asErrorMessage } from "./errors.js";
 import { loadEmployee } from "./employee.js";
+import { inspectGeneration } from "./generation.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
 import { readCompactRequest, removeCompactRequest } from "./compact-request.js";
 import { getLockStatus, createEmployeeLock } from "./lock.js";
@@ -465,6 +466,38 @@ export function snapshotSession(source) {
         throw error;
     }
 }
+/**
+ * Resolve which generation a consult reads.
+ *
+ * `requested === undefined` keeps the historical behaviour (the target's current
+ * generation). An explicit index must be a safe positive integer recorded in the
+ * employee metadata and must still resolve to a present, parseable session file:
+ * anything else is a hard error, never a silent fallback to the current
+ * generation. Only metadata-recorded paths are used, so no caller can supply an
+ * arbitrary path (`record.file` is validated to be under `sessions/`).
+ */
+export function resolveConsultGeneration(employee, requested) {
+    if (requested === undefined) {
+        return { index: employee.metadata.generation.current, sourcePath: employee.currentGenerationPath };
+    }
+    if (!Number.isSafeInteger(requested) || requested < 1) {
+        throw new RteamError("INVALID_INPUT", `Generation must be a positive integer, got ${String(requested)}`);
+    }
+    const record = employee.metadata.generation.generations.find((entry) => entry.index === requested);
+    if (record === undefined) {
+        throw new RteamError("GENERATION_MISSING", `${employee.metadata.name}: generation ${requested} does not exist (available: ${employee.metadata.generation.generations
+            .map((entry) => entry.index)
+            .join(", ") || "none"})`);
+    }
+    const inspection = inspectGeneration(employee.employeeDir, record);
+    if (!inspection.exists) {
+        throw new RteamError("GENERATION_MISSING", `${employee.metadata.name}: generation ${requested} file is missing (${record.file})`);
+    }
+    if (!inspection.valid) {
+        throw new RteamError("GENERATION_INVALID", `${employee.metadata.name}: generation ${requested} is not a valid session (${record.file}): ${inspection.error ?? "invalid session content"}`);
+    }
+    return { index: record.index, sourcePath: inspection.absolutePath };
+}
 export async function consultEmployee(workspaceRoot, targetName, input, options = {}) {
     if (input.question.trim().length === 0) {
         throw new RteamError("INVALID_INPUT", "Consult question must not be empty");
@@ -472,7 +505,8 @@ export async function consultEmployee(workspaceRoot, targetName, input, options 
     const employee = loadEmployee(workspaceRoot, targetName);
     assertActive(employee);
     const tools = allowlistFor(employee);
-    const snapshot = snapshotSession(employee.currentGenerationPath);
+    const resolved = resolveConsultGeneration(employee, input.generation);
+    const snapshot = snapshotSession(resolved.sourcePath);
     let rpc;
     try {
         const started = Date.now();
@@ -489,6 +523,7 @@ export async function consultEmployee(workspaceRoot, targetName, input, options 
         return {
             target: targetName,
             from,
+            generation: resolved.index,
             text,
             usage: run.usage,
             ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),

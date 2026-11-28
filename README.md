@@ -393,16 +393,45 @@ generation, compaction count, restart count, and any RPC UI warnings.
 ```text
 --question <text>             required
 --from <name>
+--generation <n>              1-based generation to read (default: current)
 --concurrency <n>             parallel targets (default 4)
 --timeout <seconds>
 --json
 ```
 
-Consultation copies a trimmed snapshot of the target's current session to a
-temporary file, runs a short-lived RPC process, and deletes the temporary
-directory. It never writes the target's session and takes no target write lock.
-The question asks for a one-shot answer without tool exploration. If the model
-chooses to use a tool anyway, the snapshot still protects the target session.
+Consultation copies a trimmed snapshot of the selected session to a temporary
+file, runs a short-lived RPC process, and deletes the temporary directory. It
+never writes the target's session and takes no target write lock. The question
+asks for a one-shot answer without tool exploration. If the model chooses to use
+a tool anyway, the snapshot still protects the target session.
+
+`--generation` selects which generation the snapshot is taken from; the result
+always reports the generation that was actually consulted (`generation` in
+`--json`, and `--- <name> (generation N) ---` in human output).
+
+- Omitting it keeps the previous behaviour: the target's **current** generation.
+- The selector is a **1-based index only** — the same numbers `rteam history`
+  prints. There is no `--session`, path, or `file:` form; only generations
+  recorded in `employee.json` are readable.
+- A generation that is not recorded, whose file is missing, or whose file is not
+  a valid JSONL session is a **hard error**. rteam never silently falls back to
+  the current generation.
+- `--generation N` with several targets applies N to **each** target
+  independently: targets that have generation N answer, the others fail
+  (per-target isolation, exit code 1). It is not all-or-nothing.
+- Only the **messages** of the old generation are consulted. The employee's
+  current model, thinking level, tools, and system prompt still apply — an old
+  generation does not restore its historical configuration, and pi does not load
+  the `parentSession` chain.
+- Ancestors are never merged automatically. Reading generation 1 gives exactly
+  generation 1; reading generation 2 gives whatever that file contains
+  (typically the compaction summary plus retained messages).
+- Self-consult is allowed: `rteam consult <self> --generation 1` reads your own
+  earlier generation without switching the current pointer.
+- **Privacy/capability note:** `--generation` can read context that compaction
+  removed, so the existing `consult` permission is the only boundary. Grant it
+  accordingly. Batch-generation runs still require `--generation`; there is no
+  "consult everything" mode.
 
 `compact` options:
 
@@ -964,10 +993,18 @@ The extension registers one `rteam` tool:
 |---|---|---|
 | `list`, `show`, `history` | none | Read company/profile/generation data |
 | `delegate` | `delegate` | Run another active employee synchronously |
-| `consult` | `consult` | Snapshot consultation; never writes the target session |
+| `consult` | `consult` | Snapshot consultation of the current or a given generation; never writes the target session |
 | `compact` self | `compactSelf` | Safe-point self-compaction |
 | `compact` other | `compactOthers` | Compact another employee with its lock |
 | `recruit`, `update`, `fire` | `manage` | Administrative operations |
+
+`consult` accepts `question`, `target` (one or an array), `concurrency`,
+`timeoutSeconds`, and `generation` (1-based integer; omitted = current). A
+non-integer, `0`, or negative `generation` is rejected with `INVALID_INPUT`; a
+generation that is not recorded or is broken is reported per target as
+`GENERATION_MISSING` / `GENERATION_INVALID`. Results include the consulted
+generation in the text (`[generation N; usage]`) and in
+`details.result[].result.generation`.
 
 `recruit` accepts `model` and `thinking`; `update` accepts `model`, `thinking`,
 and `clearThinking` (deletes `settings.defaultThinkingLevel`). Passing `thinking`

@@ -97,6 +97,7 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
             target,
             from: "alice",
             text: `consulted:${target}`,
+            generation: 1,
             usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: 0 },
             aborted: false,
             elapsedMs: 1,
@@ -707,6 +708,71 @@ test("session_start applies thinking-only configuration and survives bad setting
     assert.equal(harness.behavior.thinkingLevels.length, 1);
     assert.equal(fake.notifications.length, 1);
     assert.match(fake.notifications[0] ?? "", /could not read .*settings\.json/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("rteam tool consults a specific generation and rejects invalid indexes", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const parameters = harness.tool.parameters as {
+      additionalProperties?: boolean;
+      properties: Record<string, { type?: string; minimum?: number }>;
+    };
+    assert.equal(parameters.properties.generation?.type, "integer");
+    assert.equal(parameters.properties.generation?.minimum, 1);
+    assert.equal(parameters.additionalProperties, false);
+    // No path/session escape hatch.
+    assert.equal("session" in parameters.properties, false);
+    assert.equal("path" in parameters.properties, false);
+
+    const explicit = await invoke(
+      harness,
+      { action: "consult", target: "bob", question: "what?", generation: 2 },
+      fake.context,
+    );
+    assert.equal(explicit.isError, undefined, explicit.content[0]?.text);
+    assert.equal((harness.calls.consult[0]?.input as { generation?: number }).generation, 2);
+    assert.equal((harness.calls.consult[0]?.input as { from?: string }).from, "alice");
+
+    // Text and details both report the consulted generation.
+    const details = explicit.details as {
+      result: Array<{ result?: { generation: number } }>;
+    };
+    assert.equal(details.result[0]?.result?.generation, 1);
+
+    // Omitted generation keeps the historical payload (no `generation` key).
+    const implicit = await invoke(harness, { action: "consult", target: "bob", question: "what?" }, fake.context);
+    assert.equal(implicit.isError, undefined);
+    assert.equal("generation" in (harness.calls.consult[1]?.input as Record<string, unknown>), false);
+
+    // Self-consult of an own generation is allowed (no self rejection).
+    const self = await invoke(
+      harness,
+      { action: "consult", target: "alice", question: "recall?", generation: 1 },
+      fake.context,
+    );
+    assert.equal(self.isError, undefined, self.content[0]?.text);
+    assert.deepEqual(harness.calls.consult[2]?.targets, ["alice"]);
+    assert.equal((harness.calls.consult[2]?.input as { generation?: number }).generation, 1);
+
+    // Invalid indexes are rejected before any operation runs.
+    for (const generation of [0, -1, 1.5, "2", null]) {
+      const rejected = await invoke(
+        harness,
+        { action: "consult", target: "bob", question: "x", generation },
+        fake.context,
+      );
+      assert.equal(rejected.isError, true, `generation ${String(generation)} must be rejected`);
+      assert.match(rejected.content[0]?.text ?? "", /INVALID_INPUT/);
+    }
+    assert.equal(harness.calls.consult.length, 3);
   } finally {
     workspace.cleanup();
   }
