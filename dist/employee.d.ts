@@ -1,4 +1,5 @@
 import { type EmployeeListEntry, type EmployeeMetadata, type EmployeePermissions, type EmployeeToolConfig, type GenerationInspection, type LoadedEmployee, type ResourceInfo, type ToolAllowlistResult } from "./types.js";
+import { type EmployeeCostScan } from "./cost.js";
 export interface EmployeePaths {
     workspaceRoot: string;
     companyDir: string;
@@ -25,6 +26,8 @@ export interface EmployeeDetails {
     currentGeneration: GenerationInspection;
     generationCount: number;
     sessionEntryCount: number;
+    /** Deduplicated cost across every recorded generation (see src/cost.ts). */
+    costScan: EmployeeCostScan;
 }
 export declare function getEmployeeDetails(workspaceRoot: string, name: string): EmployeeDetails;
 export declare function readAgentsFile(employeeDir: string): string | undefined;

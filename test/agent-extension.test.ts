@@ -384,6 +384,69 @@ test("manage actions recruit, update, show, history, and fire through the tool",
   }
 });
 
+test("rename action hard-renames another employee and refuses self-rename", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const renamed = await invoke(harness, { action: "rename", target: "bob", name: "carol" }, fake.context);
+    assert.equal(renamed.isError, undefined, renamed.content[0]?.text);
+    assert.match(renamed.content[0]?.text ?? "", /Renamed bob -> carol/);
+    const details = renamed.details as { result?: { newName?: string } } | undefined;
+    assert.equal(details?.result?.newName, "carol");
+    assert.equal(loadEmployee(workspace.root, "carol").metadata.name, "carol");
+
+    const self = await invoke(harness, { action: "rename", target: "alice", name: "zed" }, fake.context);
+    assert.equal(self.isError, true);
+    assert.match(self.content[0]?.text ?? "", /cannot rename itself/);
+
+    const missing = await invoke(harness, { action: "rename", target: "carol" }, fake.context);
+    assert.equal(missing.isError, true);
+    assert.match(missing.content[0]?.text ?? "", /requires name/);
+
+    const conflict = await invoke(harness, { action: "rename", target: "carol", name: "alice" }, fake.context);
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0]?.text ?? "", /already exists/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("rename action fails fast when the target employee is busy", async () => {
+  const workspace = makeWorkspace();
+  const { createEmployeeLock } = await import("../src/lock.js");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const lock = createEmployeeLock(join(workspace.root, ".rteam"), "bob");
+    const handle = await lock.acquire({ timeoutMs: 2_000 });
+    try {
+      const started = Date.now();
+      const result = await invoke(
+        harness,
+        { action: "rename", target: "bob", name: "carol", lockTimeoutSeconds: 1 },
+        fake.context,
+      );
+      assert.equal(result.isError, true);
+      assert.match(result.content[0]?.text ?? "", /EMPLOYEE_BUSY/);
+      assert.ok(Date.now() - started < 10_000, "a busy rename must not queue behind the task");
+      assert.equal(existsSync(join(workspace.root, ".rteam", "employees", "carol")), false);
+    } finally {
+      await handle.release();
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
 test("compact_self in TUI runs at turn_end and writes a managed handoff", async () => {
   const workspace = makeWorkspace();
   const previous = process.env.RTEAM_HANDOFF_PATH;
@@ -607,6 +670,8 @@ test("rteam tool exposes thinking and clearThinking for recruit/update", async (
 
     const shown = await invoke(harness, { action: "show", target: "carol" }, fake.context);
     assert.equal(shown.isError, undefined);
+    const shownJson = JSON.parse(shown.content[0]?.text ?? "{}") as Record<string, unknown>;
+    assert.equal(shownJson.totalCost, 0);
   } finally {
     if (previous === undefined) delete process.env.RTEAM_GLOBAL_AGENT_DIR;
     else process.env.RTEAM_GLOBAL_AGENT_DIR = previous;

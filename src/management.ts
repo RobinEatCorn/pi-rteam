@@ -4,6 +4,12 @@ import type { EmployeeLock, LockHandle } from "./types.js";
 import { loadEmployee } from "./employee.js";
 import { RteamError } from "./errors.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
+import {
+  describeAbandonedLockScope,
+  renameEmployee,
+  type RenameEmployeeInput,
+  type RenameEmployeeResult,
+} from "./rename.js";
 import { recruitEmployee } from "./scaffold.js";
 import type {
   FireEmployeeInput,
@@ -43,6 +49,10 @@ export interface UpdateOptions extends ManagementLockOptions {
 }
 
 export interface FireOptions extends ManagementLockOptions {
+  now?: Date;
+}
+
+export interface RenameOptions extends ManagementLockOptions {
   now?: Date;
 }
 
@@ -184,6 +194,61 @@ export async function fireEmployeeLocked(
     });
   } finally {
     // Release the company lock on every path, including a failed inactive write.
+    await company.release();
+  }
+}
+
+/**
+ * Hard-rename an employee. Unlike `update`/`fire` this never waits for the
+ * employee lock: a rename has to happen while the employee is idle, so a busy
+ * (or queued) employee fails immediately with `EMPLOYEE_BUSY` instead of
+ * queueing behind a long task.
+ *
+ * Lock order is company -> employee (non-blocking), so a rename can never
+ * deadlock against `delegate`/`compact`, which only take the employee lock.
+ */
+export async function renameEmployeeLocked(
+  workspaceRoot: string,
+  oldName: string,
+  newName: string,
+  options: RenameOptions = {},
+): Promise<RenameEmployeeResult> {
+  const companyDir = companyDirOf(workspaceRoot);
+  const target = loadEmployee(workspaceRoot, oldName);
+  const companyLock = createCompanyLock(companyDir);
+  const company = await companyLock.acquire(acquireOptions(options));
+  try {
+    const employeeLock = createEmployeeLock(companyDir, target.metadata.name);
+    const employee = await employeeLock.tryAcquire({
+      staleMs: 0,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    if (!employee) {
+      throw new RteamError(
+        "EMPLOYEE_BUSY",
+        `Employee "${target.metadata.name}" is busy; rename only runs while it is idle`,
+        {
+          hint:
+            "Wait for the running task (or `rteam chat`) to finish, then retry. " +
+            "Renaming never queues behind a task and never interrupts one.",
+        },
+      );
+    }
+    let result: RenameEmployeeResult;
+    try {
+      const input: RenameEmployeeInput = {
+        newName,
+        ...(options.now === undefined ? {} : { now: options.now }),
+      };
+      result = renameEmployee(workspaceRoot, target.metadata.name, input);
+    } finally {
+      await employee.release();
+    }
+    // Checked after the release so the renamer's own ticket is not reported.
+    const abandoned = describeAbandonedLockScope(companyDir, target.metadata.name);
+    if (abandoned !== undefined) result.warnings.push(abandoned);
+    return result;
+  } finally {
     await company.release();
   }
 }

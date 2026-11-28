@@ -6,7 +6,7 @@ import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, } 
 import { consultMany, compactEmployee, delegateEmployee, delegateMany, } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
-import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, updateEmployeeLocked, } from "./management.js";
+import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked, } from "./management.js";
 import { assertDelegationAllowed, readDelegationPath, } from "./delegation.js";
 import { parseThinkingLevel, readConfiguredBehavior } from "./thinking.js";
 import { checkProtectedToolCall } from "./guard.js";
@@ -29,6 +29,7 @@ const DEFAULT_OPERATIONS = {
     updateEmployeeLocked,
     fireEmployee,
     fireEmployeeLocked,
+    renameEmployeeLocked,
 };
 /**
  * `RTEAM_APPLY_BEHAVIOR=0` disables applying the employee model/thinking.
@@ -49,6 +50,7 @@ const ACTIONS = [
     "recruit",
     "update",
     "fire",
+    "rename",
 ];
 const RTEAM_TOOL_SCHEMA = {
     type: "object",
@@ -296,6 +298,8 @@ function formatShow(details) {
         tools: details.allowlist.tools,
         resources: details.resources,
         generationCount: details.generationCount,
+        totalCost: details.costScan.totalCost,
+        ...(details.costScan.warnings.length === 0 ? {} : { costWarnings: details.costScan.warnings }),
     };
 }
 function isNoopCompactionMessage(message) {
@@ -785,6 +789,41 @@ export function createRteamAgentExtension(identity, options = {}) {
                 },
             };
         }
+        if (action === "rename") {
+            assertPermission(caller, "manage");
+            const target = oneTargetOf(params, identity.employee);
+            const newName = stringParam(params, "name");
+            if (newName === undefined || newName.trim().length === 0) {
+                throw new RteamError("INVALID_INPUT", "rename requires name (the new employee name)");
+            }
+            if (target === identity.employee) {
+                throw new RteamError("INVALID_INPUT", "An employee cannot rename itself", {
+                    hint: "Ask the operator (or another employee with manage) to rename you.",
+                });
+            }
+            const result = await operations.renameEmployeeLocked(identity.workspaceRoot, target, newName.trim(), managementLockOptions(params, signal));
+            return {
+                text: [
+                    `Renamed ${result.oldName} -> ${result.newName}.`,
+                    `Directory: ${result.employeeDir}`,
+                    `Generations: ${result.generations}`,
+                    ...result.warnings.map((entry) => `Warning: ${entry.message}`),
+                ].join("\n"),
+                details: {
+                    action,
+                    ok: true,
+                    caller: identity.employee,
+                    target,
+                    result: {
+                        oldName: result.oldName,
+                        newName: result.newName,
+                        employeeDir: result.employeeDir,
+                        changed: result.changed,
+                        warnings: result.warnings,
+                    },
+                },
+            };
+        }
         assertPermission(caller, "manage");
         const target = oneTargetOf(params, identity.employee);
         const purge = booleanParam(params, "purge") === true;
@@ -921,7 +960,7 @@ export function createRteamAgentExtension(identity, options = {}) {
         pi.registerTool({
             name: RTEAM_TOOL_NAME,
             label: "rteam",
-            description: "Collaborate inside the rteam company. Actions: list, show, history, delegate, consult, compact, recruit, update, fire. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
+            description: "Collaborate inside the rteam company. Actions: list, show, history, delegate, consult, compact, recruit, update, fire, rename. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
             promptSnippet: "Use rteam to list employees, delegate work, consult teammates, compact sessions, or manage the company when allowed.",
             promptGuidelines: [
                 "Use rteam action=list/show/history to inspect the company before delegating or consulting.",
@@ -931,6 +970,7 @@ export function createRteamAgentExtension(identity, options = {}) {
                 "Use rteam action=consult with target and question for a one-shot answer that does not write to the target session (up to 4 in parallel by default).",
                 "Use rteam action=compact with target=\"self\" to request self-compaction; in RPC tasks it runs at the task boundary.",
                 "Use rteam action=update with target and model/thinking to change an employee's configured model or thinking level (clearThinking removes the thinking override).",
+                "Use rteam action=rename with target (current name) and name (new name) to hard-rename an idle employee; it never keeps an alias and refuses when the employee is busy.",
                 "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
             ],
             parameters: RTEAM_TOOL_SCHEMA,

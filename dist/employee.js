@@ -9,6 +9,7 @@ import { validateEmployeeName } from "./names.js";
 import { validatePermissions } from "./permissions.js";
 import { validateToolConfig, computeToolAllowlist } from "./tools.js";
 import { inspectGeneration, inspectSessionFile } from "./generation.js";
+import { scanEmployeeCost } from "./cost.js";
 export function employeePaths(workspaceRoot, name) {
     const paths = companyPaths(workspaceRoot);
     const employeeDir = join(paths.employeesDir, validateEmployeeName(name));
@@ -381,6 +382,8 @@ export function getEmployeeDetails(workspaceRoot, name) {
         currentGeneration,
         generationCount: employee.metadata.generation.generations.length,
         sessionEntryCount: session?.entries.length ?? currentGeneration.entryCount,
+        // Never fatal: a broken generation only adds warnings.
+        costScan: scanEmployeeCost(employee),
     };
 }
 export function readAgentsFile(employeeDir) {

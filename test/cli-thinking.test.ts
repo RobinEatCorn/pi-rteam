@@ -179,7 +179,7 @@ test("status shows actual THINKING plus configured model/thinking and stays read
     result = run(root, ["status", "alice"], env);
     assert.equal(result.status, 0, result.stderr);
     const lines = result.stdout.trim().split("\n");
-    assert.equal(lines[0], "NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONFIG\tCONTEXT\tACTIVITY");
+    assert.equal(lines[0], "NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONFIG\tCOST\tCONTEXT\tACTIVITY");
     const row = (lines[1] ?? "").split("\t");
     assert.equal(row[0], "alice");
     assert.equal(row[4], "fake/fake-model");

@@ -32,6 +32,7 @@ import {
   DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS,
   fireEmployeeLocked,
   recruitEmployeeLocked,
+  renameEmployeeLocked,
   updateEmployeeLocked,
 } from "./management.js";
 import {
@@ -74,6 +75,7 @@ export interface RteamAgentOperations {
   updateEmployeeLocked: typeof updateEmployeeLocked;
   fireEmployee: typeof fireEmployee;
   fireEmployeeLocked: typeof fireEmployeeLocked;
+  renameEmployeeLocked: typeof renameEmployeeLocked;
 }
 
 const AUTO_CONTINUE_PROMPT =
@@ -94,6 +96,7 @@ const DEFAULT_OPERATIONS: RteamAgentOperations = {
   updateEmployeeLocked,
   fireEmployee,
   fireEmployeeLocked,
+  renameEmployeeLocked,
 };
 
 export interface RteamAgentOptions {
@@ -188,6 +191,7 @@ const ACTIONS = [
   "recruit",
   "update",
   "fire",
+  "rename",
 ] as const;
 
 const RTEAM_TOOL_SCHEMA: Record<string, unknown> = {
@@ -457,6 +461,8 @@ function formatShow(details: ReturnType<typeof getEmployeeDetails>): Record<stri
     tools: details.allowlist.tools,
     resources: details.resources,
     generationCount: details.generationCount,
+    totalCost: details.costScan.totalCost,
+    ...(details.costScan.warnings.length === 0 ? {} : { costWarnings: details.costScan.warnings }),
   };
 }
 
@@ -1023,6 +1029,47 @@ export function createRteamAgentExtension(
       };
     }
 
+    if (action === "rename") {
+      assertPermission(caller, "manage");
+      const target = oneTargetOf(params, identity.employee);
+      const newName = stringParam(params, "name");
+      if (newName === undefined || newName.trim().length === 0) {
+        throw new RteamError("INVALID_INPUT", "rename requires name (the new employee name)");
+      }
+      if (target === identity.employee) {
+        throw new RteamError("INVALID_INPUT", "An employee cannot rename itself", {
+          hint: "Ask the operator (or another employee with manage) to rename you.",
+        });
+      }
+      const result = await operations.renameEmployeeLocked(
+        identity.workspaceRoot,
+        target,
+        newName.trim(),
+        managementLockOptions(params, signal),
+      );
+      return {
+        text: [
+          `Renamed ${result.oldName} -> ${result.newName}.`,
+          `Directory: ${result.employeeDir}`,
+          `Generations: ${result.generations}`,
+          ...result.warnings.map((entry) => `Warning: ${entry.message}`),
+        ].join("\n"),
+        details: {
+          action,
+          ok: true,
+          caller: identity.employee,
+          target,
+          result: {
+            oldName: result.oldName,
+            newName: result.newName,
+            employeeDir: result.employeeDir,
+            changed: result.changed,
+            warnings: result.warnings,
+          },
+        },
+      };
+    }
+
     assertPermission(caller, "manage");
     const target = oneTargetOf(params, identity.employee);
     const purge = booleanParam(params, "purge") === true;
@@ -1179,7 +1226,7 @@ export function createRteamAgentExtension(
       name: RTEAM_TOOL_NAME,
       label: "rteam",
       description:
-        "Collaborate inside the rteam company. Actions: list, show, history, delegate, consult, compact, recruit, update, fire. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
+        "Collaborate inside the rteam company. Actions: list, show, history, delegate, consult, compact, recruit, update, fire, rename. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
       promptSnippet:
         "Use rteam to list employees, delegate work, consult teammates, compact sessions, or manage the company when allowed.",
       promptGuidelines: [
@@ -1190,6 +1237,7 @@ export function createRteamAgentExtension(
         "Use rteam action=consult with target and question for a one-shot answer that does not write to the target session (up to 4 in parallel by default).",
         "Use rteam action=compact with target=\"self\" to request self-compaction; in RPC tasks it runs at the task boundary.",
         "Use rteam action=update with target and model/thinking to change an employee's configured model or thinking level (clearThinking removes the thinking override).",
+        "Use rteam action=rename with target (current name) and name (new name) to hard-rename an idle employee; it never keeps an alias and refuses when the employee is busy.",
         "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
       ],
       parameters: RTEAM_TOOL_SCHEMA,

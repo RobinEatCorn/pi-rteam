@@ -266,6 +266,11 @@ export interface SessionEntryLike {
 /** Minimal cross-process employee lock surface. Implemented in task group 3. */
 export interface EmployeeLock {
   acquire(options?: LockAcquireOptions): Promise<LockHandle>;
+  /**
+   * Non-blocking single attempt. Resolves to a handle when the lock was taken,
+   * or `undefined` when another process holds it or is queued ahead.
+   */
+  tryAcquire(options?: LockAcquireOptions): Promise<LockHandle | undefined>;
 }
 
 export interface LockAcquireOptions {

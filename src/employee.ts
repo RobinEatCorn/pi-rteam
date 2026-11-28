@@ -26,6 +26,7 @@ import { validateEmployeeName } from "./names.js";
 import { validatePermissions } from "./permissions.js";
 import { validateToolConfig, computeToolAllowlist } from "./tools.js";
 import { inspectGeneration, inspectSessionFile } from "./generation.js";
+import { scanEmployeeCost, type EmployeeCostScan } from "./cost.js";
 
 export interface EmployeePaths {
   workspaceRoot: string;
@@ -428,6 +429,8 @@ export interface EmployeeDetails {
   currentGeneration: GenerationInspection;
   generationCount: number;
   sessionEntryCount: number;
+  /** Deduplicated cost across every recorded generation (see src/cost.ts). */
+  costScan: EmployeeCostScan;
 }
 
 export function getEmployeeDetails(workspaceRoot: string, name: string): EmployeeDetails {
@@ -469,6 +472,8 @@ export function getEmployeeDetails(workspaceRoot: string, name: string): Employe
     currentGeneration,
     generationCount: employee.metadata.generation.generations.length,
     sessionEntryCount: session?.entries.length ?? currentGeneration.entryCount,
+    // Never fatal: a broken generation only adds warnings.
+    costScan: scanEmployeeCost(employee),
   };
 }
 

@@ -119,6 +119,7 @@ class FifoLock {
     defaultTimeoutMs;
     onWait;
     ticketPath;
+    ticketName;
     acquiredOwner;
     heartbeat;
     released = false;
@@ -147,24 +148,9 @@ class FifoLock {
             throw new Error("lock has been released");
         const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
         const staleMs = options.staleMs ?? this.staleMs;
-        ensureDir(this.queueDir);
-        ensureDir(this.lockDir);
+        this.createTicket();
         const startedAt = Date.now();
-        const ticketName = `${process.hrtime.bigint().toString().padStart(24, "0")}-${process.pid}-${randomBytes(4).toString("hex")}.ticket`;
-        this.ticketPath = join(this.queueDir, ticketName);
-        try {
-            writeFileSync(this.ticketPath, `${JSON.stringify({
-                employee: this.employeeName,
-                pid: process.pid,
-                host: hostname(),
-                createdAt: startedAt,
-            })}\n`, { flag: "wx", mode: 0o600 });
-        }
-        catch (error) {
-            throw new RteamError("RPC_SPAWN_FAILED", `Cannot create lock ticket: ${asErrorMessage(error)}`, {
-                cause: error,
-            });
-        }
+        const ticketName = this.currentTicketName();
         try {
             for (;;) {
                 if (options.signal?.aborted) {
@@ -197,6 +183,51 @@ class FifoLock {
             throw error;
         }
     }
+    /**
+     * One-shot acquisition: write a ticket, recover stale state, and take the lock
+     * only when this ticket is already at the head of the queue. Never waits.
+     *
+     * `undefined` means somebody else holds the lock or is queued ahead of us; the
+     * caller must treat that as "busy" and must not retry in a loop. Passing
+     * `staleMs: 0` makes the single attempt recover owners/tickets left behind by
+     * crashed processes, so a dead run never blocks the caller for `staleMs`.
+     */
+    async tryAcquire(options = {}) {
+        if (this.acquiredOwner)
+            throw new Error("lock already acquired");
+        if (this.released)
+            throw new Error("lock has been released");
+        if (options.signal?.aborted) {
+            throw new RteamError("TASK_ABORTED", `Lock acquisition for ${this.displayName} was aborted`);
+        }
+        const staleMs = options.staleMs ?? this.staleMs;
+        this.createTicket();
+        const ticketName = this.currentTicketName();
+        try {
+            this.cleanStale(staleMs);
+            if (this.listTickets()[0] !== ticketName) {
+                this.cleanupTicket();
+                return undefined;
+            }
+            if (!this.tryAcquireHeld(ticketName)) {
+                this.cleanupTicket();
+                return undefined;
+            }
+            // A higher-priority ticket may have appeared while the held dir was being
+            // created; give it back instead of jumping the queue.
+            if (this.listTickets()[0] !== ticketName) {
+                this.removeHeldIfOwned();
+                this.cleanupTicket();
+                return undefined;
+            }
+            this.startHeartbeat(staleMs);
+            return this;
+        }
+        catch (error) {
+            this.cleanupTicket();
+            throw error;
+        }
+    }
     async release() {
         if (this.released)
             return;
@@ -208,6 +239,31 @@ class FifoLock {
         this.removeHeldIfOwned();
         this.cleanupTicket();
         this.acquiredOwner = undefined;
+    }
+    createTicket() {
+        ensureDir(this.queueDir);
+        ensureDir(this.lockDir);
+        const ticketName = `${process.hrtime.bigint().toString().padStart(24, "0")}-${process.pid}-${randomBytes(4).toString("hex")}.ticket`;
+        this.ticketName = ticketName;
+        this.ticketPath = join(this.queueDir, ticketName);
+        try {
+            writeFileSync(this.ticketPath, `${JSON.stringify({
+                employee: this.employeeName,
+                pid: process.pid,
+                host: hostname(),
+                createdAt: Date.now(),
+            })}\n`, { flag: "wx", mode: 0o600 });
+        }
+        catch (error) {
+            throw new RteamError("RPC_SPAWN_FAILED", `Cannot create lock ticket: ${asErrorMessage(error)}`, {
+                cause: error,
+            });
+        }
+    }
+    currentTicketName() {
+        if (!this.ticketName)
+            throw new Error("no ticket has been created");
+        return this.ticketName;
     }
     listTickets() {
         try {

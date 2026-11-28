@@ -1,4 +1,4 @@
-import { type LoadedEmployee, type LockOwner } from "./types.js";
+import { type Diagnostic, type LoadedEmployee, type LockOwner } from "./types.js";
 import { type BuiltGeneration } from "./generation-builder.js";
 import { type RpcCompactionResult, type RpcSessionStats, type RpcUsage } from "./rpc.js";
 export interface TaskRunnerOptions {
@@ -102,7 +102,12 @@ export interface EmployeeStatus {
     autoCompactionEnabled?: boolean;
     contextUsage?: ContextUsage;
     tokens?: RpcSessionStats["tokens"];
+    /** pi's cost for the current session file only (one generation). */
     cost?: number;
+    /** Deduplicated cost across every recorded generation (see src/cost.ts). */
+    totalCost?: number;
+    /** Non-fatal problems while summing totalCost. */
+    costWarnings?: Diagnostic[];
     error?: string;
     uiWarnings: string[];
 }

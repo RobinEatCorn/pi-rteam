@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {} from "./types.js";
 import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
+import { scanEmployeeCost } from "./cost.js";
 import { loadEmployee } from "./employee.js";
 import { inspectGeneration } from "./generation.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
@@ -693,6 +694,22 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
     // Display-only: what the employee is configured to use. Applying it is the
     // rteam-agent extension's job on the next authoritative start, never status.
     const configured = readConfiguredBehavior(employee.settings);
+    // A local file scan: cheap next to the pi RPC probe above, and it must never
+    // make status fail. `totalCost` is omitted when the scan cannot run.
+    const costWarnings = [];
+    let totalCost;
+    try {
+        const scan = scanEmployeeCost(employee);
+        totalCost = scan.totalCost;
+        costWarnings.push(...scan.warnings);
+    }
+    catch (cause) {
+        costWarnings.push({
+            severity: "warning",
+            code: "cost-scan-failed",
+            message: `Could not sum total cost for ${targetName}: ${asErrorMessage(cause)}`,
+        });
+    }
     return {
         target: targetName,
         active: employee.metadata.active,
@@ -715,6 +732,8 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
         ...(stats?.contextUsage === undefined ? {} : { contextUsage: stats.contextUsage }),
         ...(stats?.tokens === undefined ? {} : { tokens: stats.tokens }),
         ...(stats?.cost === undefined ? {} : { cost: stats.cost }),
+        ...(totalCost === undefined ? {} : { totalCost }),
+        ...(costWarnings.length === 0 ? {} : { costWarnings }),
         ...(error === undefined ? {} : { error }),
         uiWarnings: [...(rpc?.uiWarnings ?? [])],
     };

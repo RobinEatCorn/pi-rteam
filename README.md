@@ -291,6 +291,7 @@ rteam show <name> [--json]
 rteam history <name> [--json]
 rteam recruit <name> [options]
 rteam update <name> [options]
+rteam rename <old> <new> [--lock-timeout <seconds>] [--json]
 rteam fire <name> [--purge --yes] [--json]
 rteam doctor [--global-agent-dir <dir>] [--json]
 ```
@@ -356,6 +357,38 @@ requires both `--purge` and `--yes`:
 rteam fire alice
 rteam fire alice --purge --yes
 ```
+
+`rename` is a **hard rename**: the old name is released (there is no alias or
+redirect) and the new name is the only way to reach the employee.
+
+```bash
+rteam rename alice carol
+rteam rename alice carol --json
+```
+
+- It only runs while the employee is **idle**. A running `delegate`/`chat`/`compact`
+  or a queued waiter makes it fail immediately with `EMPLOYEE_BUSY`; it never
+  queues behind a task and never interrupts one. Inactive employees can be
+  renamed.
+- It moves `.rteam/employees/<old>` to `.rteam/employees/<new>`, rewrites
+  `employee.json.name`, regenerates `extensions/rteam-agent.ts`, and removes the
+  old chat overlay (`.rteam/runtime/chat/<old>`).
+- Sessions, generations, `AGENTS.md`, permissions, settings, and the active/fired
+  state are preserved. Session files are **not** rewritten, so the
+  `parentSession` paths inside archived generations keep pointing at the old
+  directory (see [Known limitations](#known-limitations)).
+- The old lock scope `.rteam/locks/<old>` stays behind as an empty tombstone.
+  Moving or deleting it would strand processes that are already queued there, so
+  rteam never touches it.
+- A customised `extensions/rteam-agent.ts` aborts the rename
+  (`EMPLOYEE_EXTENSION_CUSTOM`): the file embeds the employee name and directory,
+  so it must be restored to the generated wrapper first.
+
+The whole transaction is protected by the company mutation lock (`--lock-timeout`,
+default 30 s) plus a non-blocking employee lock. If a write fails after the
+directory was moved, rteam moves it back and restores the previous metadata; if
+that rollback is impossible the command fails loudly with manual-repair
+instructions instead of pretending to succeed.
 
 `doctor` checks Node.js, pi, the installed `dist/`, global auth/models, the
 current workspace, and lock writability. It is read-only and can be run outside a
@@ -687,7 +720,9 @@ display-inheritance overlay. Model/thinking behaviour is always the employee's.
 ### `status` vs `show`
 
 - `status` shows the **actual** session values (`model`, `thinking`) and is
-  read-only. It runs pi with `RTEAM_APPLY_BEHAVIOR=0`, an internal switch that
+  read-only. It also reports two different cost numbers (see
+  [Cost accounting](#cost-accounting)): `COST` (all generations, deduplicated)
+  and, in `--json`, `cost` (pi's current session). It runs pi with `RTEAM_APPLY_BEHAVIOR=0`, an internal switch that
   makes the extension skip applying anything, so status itself never adds
   `model_change`/`thinking_level_change` entries and never passes behaviour
   flags. pi may still backfill a missing `thinking_level_change` for an old
@@ -735,6 +770,38 @@ automatically. Restore the generated extension (`rteam update <name>` rewrites i
 when the file is not custom, or delete the custom file) or clear the overrides.
 
 ---
+
+## Cost accounting
+
+`status` and `show` report a **total cost for the employee** across every
+generation. It answers the same question as pi's own session cost, but for the
+whole history instead of one session file:
+
+- Sources, mirroring pi's `getSessionStats()`: assistant messages, tool results
+  that carry usage, `compaction`/`branch_summary` entries, and `usage` entries
+  such as cache warming. `usage.cost.total` is preferred; a bare numeric
+  `usage.cost` from older sessions is accepted.
+- Entries are deduplicated by session entry id. Each new generation copies the
+  retained entries verbatim (same ids), so summing files without deduplication
+  over-counted by 20–27% on real employees.
+- Only the employee's own generations are scanned. Delegated work is billed to
+  the employee that ran it, not to the caller.
+- The scan is local and cheap (a few milliseconds for a 1 MB generation; the
+  whole company is well under a second) and never mutates a session.
+
+Two fields, two meanings:
+
+| Field | Where | Meaning |
+| --- | --- | --- |
+| `cost` | `status --json` | pi's cost for the **current** session file |
+| `totalCost` | `status --json`, `show --json` | deduplicated cost of **all** generations |
+| `COST` | `status` table | `totalCost`, formatted `$0.0000` |
+| `Total cost` | `show` | `totalCost` |
+
+Missing generations, malformed lines, entries without an `id` (counted once
+each), and usage without a numeric cost are reported as warnings — they never
+make `status` fail, and `COST` stays visible. Costs are catalog/provider
+estimates: they are not a bill.
 
 ## Isolation and context
 
@@ -1113,6 +1180,7 @@ The extension registers one `rteam` tool:
 | `consult` | `consult` | Snapshot consultation of the current or a given generation; never writes the target session |
 | `compact` self | `compactSelf` | Safe-point self-compaction |
 | `compact` other | `compactOthers` | Compact another employee with its lock |
+| `rename` | `manage` | Hard-rename an idle employee (never the caller itself) |
 | `recruit`, `update`, `fire` | `manage` | Administrative operations |
 
 `consult` accepts `question`, `target` (one or an array), `concurrency`,
@@ -1126,6 +1194,10 @@ generation in the text (`[generation N; usage]`) and in
 `delegate` accepts `task`, `expectedOutput`, `target` (one name or an array), `timeoutSeconds`, `lockTimeoutSeconds`, and `maxGenerations`. All targets start at once; results keep the requested order and a failed target does not cancel the others (the tool result is `isError: true` but still contains the successful targets' answers). Repeating a target is allowed and serialized by the employee lock, and independent `rteam` calls — several in one message, or `Promise.all` in a codemode script — really do run in parallel.
 
 When one target fails, `details.result` still holds every target (in input order) with `error`/`code` on the failures, and `details.errors` lists just those. Nothing is retried.
+
+`rename` takes `target` (current name) and `name` (new name). It refuses to rename
+the caller itself: the running extension embeds the caller's identity, so a
+self-rename would leave the process pointing at a directory that no longer exists.
 
 `recruit` accepts `model` and `thinking`; `update` accepts `model`, `thinking`,
 and `clearThinking` (deletes `settings.defaultThinkingLevel`). Passing `thinking`
@@ -1216,7 +1288,9 @@ The acceptance checklist is [`docs/acceptance.md`](docs/acceptance.md). It cover
 - consult by generation (§11), codemode defaults (§10), project trust /
   dynamic tools / fd-rg cache (§12 + `plan/rteam-project-trust-tools-cache-report.md`);
 - parallel delegation, the lock scopes, and delegation chains (§13 +
-  `plan/rteam-parallel-employees-report.md`).
+  `plan/rteam-parallel-employees-report.md`);
+- employee rename and the cross-generation total cost (§14 +
+  `plan/rteam-rename-total-cost-report.md`).
 
 The deterministic command is:
 
@@ -1294,6 +1368,26 @@ contain the design rationale.
   changes made in a chat TUI live in the overlay (and the session) and are
   regenerated from the operator/employee settings on the next chat. Only
   `--no-user-settings` writes the employee `settings.json`.
+- **`rename` leaves stale session lineage.** Session files are never rewritten, so
+  archived generations keep a `parentSession` pointing at the old employee
+  directory. pi only uses that field for the TUI `/resume` tree, and a missing
+  parent simply becomes a root, so resumes still work — but the generations of a
+  renamed employee are listed flat instead of nested.
+- **`rename` has a sub-millisecond unusable window.** Between `renameSync` and the
+  metadata write the employee is loadable under neither name. The locks hide that
+  from every writing command, but lock-free readers (`list`, `show`, `status`,
+  `history`) can observe one error row if they run at exactly that moment.
+- **`rename` leaves one empty lock directory per historical name.** `.rteam/locks/`
+  keeps growing by one empty `queue/`+`held/` tree per rename; rteam never
+  deletes them because removing a scope with a queued waiter would hang that
+  waiter forever.
+- **`rename` does not rewrite text.** `AGENTS.md`, past messages, delegation
+  `from` fields, and anything a human wrote still mention the old name.
+- **Total cost is a scan, not a bill.** `COST`/`totalCost` come from
+  `usage.cost.total` in the session files (catalog/provider estimates); caching,
+  discounts, failed requests, and provider billing rules can differ. Sessions
+  written by pi versions or providers without cost data contribute 0 and add a
+  warning.
 - **Parallel delegation has no concurrency limit.** `rteam delegate a b c d` starts
   four pi processes and four model streams at once; memory, CPU, tokens, and
   provider rate limits scale with the number of targets. rteam does not throttle

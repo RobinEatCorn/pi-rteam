@@ -50,7 +50,11 @@ export interface RecruitEmployeeOptions {
 
 
 export const RTEAM_AGENT_EXTENSION_FILE = "rteam-agent.ts";
-const RTEAM_GENERATED_MARKER = "@rteam-generated";
+/**
+ * First line of every wrapper rteam generates. A file without it is treated as
+ * operator-owned and is never overwritten (see {@link isGeneratedAgentExtension}).
+ */
+export const RTEAM_GENERATED_MARKER = "@rteam-generated";
 
 export interface AgentExtensionIdentity {
   employee: string;
@@ -82,6 +86,21 @@ import { createRteamAgentExtension } from ${JSON.stringify(agentExtensionModuleU
 
 export default createRteamAgentExtension(${JSON.stringify(identity, null, 2)});
 `;
+}
+
+/**
+ * True when the employee's `rteam-agent.ts` is either absent (rteam would create
+ * it) or still the generated wrapper. A customised file returns `false`; rteam
+ * must not silently move such an employee, because the file embeds the identity.
+ */
+export function isGeneratedAgentExtension(employeeDir: string): boolean {
+  const path = join(employeeDir, "extensions", RTEAM_AGENT_EXTENSION_FILE);
+  if (!existsSync(path)) return true;
+  try {
+    return readFileSync(path, "utf8").includes(RTEAM_GENERATED_MARKER);
+  } catch {
+    return false;
+  }
 }
 
 export function ensureRteamAgentExtension(

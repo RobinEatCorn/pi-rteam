@@ -13,6 +13,7 @@ import {
   DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS,
   fireEmployeeLocked,
   recruitEmployeeLocked,
+  renameEmployeeLocked,
   updateEmployeeLocked,
 } from "./management.js";
 import {
@@ -22,6 +23,7 @@ import {
   readConfiguredBehavior,
 } from "./thinking.js";
 import { chatEmployee } from "./chat.js";
+import { formatCost } from "./cost.js";
 import {
   compactEmployee,
   consultMany,
@@ -197,8 +199,10 @@ function runShow(args: string[]): number {
   const root = companyRootFromCwd();
   const details = getEmployeeDetails(root, name);
   const configured = readConfiguredBehavior(details.employee.settings);
+  const { costScan } = details;
+  const totalCost = costScan.totalCost;
   if (parsed.values.json) {
-    printJson({ ...details, configured });
+    printJson({ ...details, configured, totalCost });
     return 0;
   }
   const employee = details.employee;
@@ -210,10 +214,12 @@ function runShow(args: string[]): number {
   process.stdout.write(`Configured thinking: ${formatConfiguredThinking(configured)}\n`);
   process.stdout.write(`Current generation: ${employee.metadata.generation.current} (${employee.metadata.generation.currentFile})\n`);
   process.stdout.write(`Generations: ${details.generationCount} total\n`);
+  process.stdout.write(`Total cost: ${formatCost(totalCost)} (all generations, deduplicated)\n`);
   process.stdout.write(`Permissions: ${formatPermissions(employee.metadata.permissions)}\n`);
   process.stdout.write(`Tools: ${details.allowlist.tools.join(", ")}\n`);
   process.stdout.write(`Resources: ${details.resources.map((resource) => `${resource.name}=${resource.kind}${resource.target ? ` -> ${resource.target}` : ""}`).join(", ")}\n`);
   printDiagnostics(employee.warnings);
+  printDiagnostics(costScan.warnings);
   printDiagnostics(details.allowlist.warnings);
   printDiagnostics(details.allowlist.errors);
   return details.allowlist.errors.length === 0 ? 0 : 1;
@@ -525,6 +531,47 @@ async function runFire(args: string[]): Promise<number> {
     process.stdout.write(`Purged employee ${result.name} (${result.employeeDir})\n`);
   } else {
     process.stdout.write(`Fired ${result.name}; sessions preserved in ${result.employeeDir}\n`);
+  }
+  return 0;
+}
+
+function renameUsage(): string {
+  return `Usage: rteam rename <old> <new> [--lock-timeout <seconds>] [--json]
+
+Renames an idle employee. The old name is released (no alias), sessions and
+history are kept as-is, and the old chat overlay is removed.
+
+Options:
+  --lock-timeout <seconds>     Maximum time to wait for the company lock (default: 30)
+  --json`;
+}
+
+async function runRename(args: string[]): Promise<number> {
+  const parsed = parseCommand(
+    args,
+    {
+      "lock-timeout": { type: "string" },
+    },
+    renameUsage(),
+  );
+  if (parsed.values.help) {
+    process.stdout.write(`${renameUsage()}\n`);
+    return 0;
+  }
+  const oldName = requiredPositional(parsed.positionals, 0, "current employee name", renameUsage());
+  const newName = requiredPositional(parsed.positionals, 1, "new employee name", renameUsage());
+  assertNoExtraPositionals(parsed.positionals, 2, renameUsage());
+  const result = await renameEmployeeLocked(companyRootFromCwd(), oldName, newName, {
+    lockTimeoutMs: parseManagementLockTimeout(parsed),
+    onWait: lockWaitNotice("company"),
+  });
+  if (parsed.values.json) {
+    printJson(result);
+  } else {
+    process.stdout.write(`Renamed ${result.oldName} -> ${result.newName}\n`);
+    process.stdout.write(`Directory: ${result.employeeDir}\n`);
+    process.stdout.write(`Generations: ${result.generations}\n`);
+    for (const item of result.warnings) process.stderr.write(`rteam: warning: ${item.message} [${item.code}]\n`);
   }
   return 0;
 }
@@ -915,18 +962,22 @@ async function runStatus(args: string[]): Promise<number> {
     process.stdout.write("(no employees)\n");
     return 0;
   }
-  process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONFIG\tCONTEXT\tACTIVITY\n");
+  process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONFIG\tCOST\tCONTEXT\tACTIVITY\n");
   for (const entry of results) {
     if (!entry.status) {
-      process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
+      process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
       continue;
     }
     const status = entry.status;
     const context = status.contextUsage?.percent === undefined ? "-" : `${status.contextUsage.percent}%`;
+    const totalCost = status.totalCost === undefined ? "-" : formatCost(status.totalCost);
     process.stdout.write(
-      `${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${status.thinking ?? "-"}\t${formatConfigDelta(status)}\t${context}\t${status.recentActivity ?? "-"}\n`,
+      `${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${status.thinking ?? "-"}\t${formatConfigDelta(status)}\t${totalCost}\t${context}\t${status.recentActivity ?? "-"}\n`,
     );
     if (status.error) process.stderr.write(`rteam: ${status.target}: ${status.error}\n`);
+    for (const warning of status.costWarnings ?? []) {
+      process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
+    }
     for (const warning of status.uiWarnings) process.stderr.write(`rteam: ui: ${warning}\n`);
   }
   return failed ? 1 : 0;
@@ -994,6 +1045,7 @@ Commands:
   update <name>                Change description, model, tools, skills, AGENTS, permissions
   history <name>               Show generation files
   fire <name>                  Mark inactive (or --purge --yes to delete)
+  rename <old> <new>           Rename an idle employee (no alias, history kept)
   delegate <name...>           Hand a task to one or more employees
   consult <name...>            Ask one-shot questions without writing their sessions
   compact <name>               Compact and create a new generation
@@ -1029,6 +1081,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         return await runUpdate(args);
       case "fire":
         return await runFire(args);
+      case "rename":
+        return await runRename(args);
       case "delegate":
         return await runDelegate(args);
       case "consult":

@@ -969,3 +969,95 @@ Boundaries: parallel delegation multiplies pi processes, memory, and token spend
 locks cover employees, generations, and management state, not arbitrary tool side
 effects; the depth limit is a product rule and shell-based `rteam delegate`
 always restarts at depth 1.
+
+
+## 14. Employee rename and cross-generation total cost
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-rename-total-cost.md`. Probe evidence:
+> `plan/rteam-rename-total-cost-probe-report.md`. Report:
+> `plan/rteam-rename-total-cost-report.md`.
+
+Scope: `rteam rename <old> <new>` plus the agent `rename` action perform a hard
+rename of an **idle** employee (no alias, sessions untouched, old lock scope kept
+as a tombstone), and `status`/`show` report a deduplicated cost across every
+generation.
+
+### 14.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 243/243 | +34 over the 209 baseline |
+| `npm run compile` | ✅ | `dist/**` regenerated |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end suite |
+
+Covered by the suite:
+
+- `test/lock-try-acquire.test.ts` (5 tests): `tryAcquire` takes an idle scope and
+  leaves it clean; returns `undefined` immediately (no waiting) while another
+  process holds the lock; refuses when a live waiter is queued ahead and leaves
+  that waiter's ticket intact; `staleMs: 0` recovers a dead owner plus dead
+  tickets; an aborted signal throws `TASK_ABORTED` without creating a ticket.
+- `test/rename.test.ts` (10 tests): directory/metadata/extension move with
+  byte-identical sessions (sha256), `AGENTS.md`/`settings.json` untouched, cost
+  unchanged, old lock scope kept, old chat overlay removed; conflicts, same name,
+  invalid names, and unknown employees rejected without side effects; custom
+  `rteam-agent.ts` refused before the move (`EMPLOYEE_EXTENSION_CUSTOM`); busy and
+  queued employees fail with `EMPLOYEE_BUSY` and succeed once idle; inactive
+  employee keeps `active:false`/`firedAt`; `rollbackRename` restores directory and
+  bytes; a forced write failure after the move is reported and leaves the
+  employee usable; a missing pre-existing extension is removed again on rollback.
+- `test/cost.test.ts` (9 tests): four usage sources match pi's `getSessionStats`
+  (assistant, toolResult, compaction, usage entry); copied entries counted once;
+  duplicate id inside one file resolves first-wins; numeric and object cost;
+  missing/non-finite cost reported; UTF-8 split across a 256 KiB chunk and blank
+  lines are handled; missing generation and malformed line become
+  warnings while a torn trailing line is ignored; id-less entries counted once;
+  a 2 000-entry file larger than one read chunk is scanned correctly.
+- `test/cli-rename.test.ts` (4 tests): happy path with byte-identical sessions and
+  a gone old name, `--json` shape, conflict/busy/usage errors, `--lock-timeout`,
+  tombstone left behind.
+- `test/cli-total-cost.test.ts` (4 tests): `status` header
+  `NAME ACTIVE BUSY GEN MODEL THINKING CONFIG COST CONTEXT ACTIVITY` with `COST`
+  after `CONFIG` (existing column indexes unchanged), `--json` `totalCost` next to
+  pi's `cost`, `show` text plus `--json` `totalCost`, missing generation warning
+  without failing status, and `totalCost` surviving a rename.
+- `test/agent-extension.test.ts` (+2 tests): the `rename` action performs the real
+  transaction through the tool, refuses self-rename, requires `name`, rejects
+  conflicts, and fails fast with `EMPLOYEE_BUSY` when the target is locked.
+
+### 14.2 Real-pi and real-session evidence
+
+| Scenario | Observed |
+|---|---|
+| Real pi resume with `parentSession` pointing at a renamed-away directory | `pi --print --session …` replied `RESUMED-OK`, exit 0; `get_session_stats` worked and pi did not rewrite the header |
+| Duplicate entry ids across generations (real employees) | planner 574 assistant messages → 479 unique ids; engineer 907 → 802; investigator 291 → 245 |
+| Deduplication effect | planner 2.725109 raw → 1.988814 deduplicated (27.0% saved); duplicate ids never disagreed on cost |
+| Scanner vs pi per generation (planner, frozen copies) | per-file scan total equal to `get_session_stats.cost` exactly (delta 0 for all four files) |
+| Scan cost | 14.8 MB / 13 files / 6 employees ≈ 0.36 s including Node start-up; 6–63 ms per employee |
+| `status.cost` vs `totalCost` | renamed employee: `cost` 0.465112 (current generation), `totalCost` 1.988814 |
+
+### 14.3 Manual acceptance matrix (⏳ pending)
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | `rteam rename` in a real TUI-based workflow | ⏳ pending | Rename an idle employee, then `rteam chat <new>` and confirm the same conversation continues |
+| 2 | `/resume` listing after a rename | ⏳ pending | Confirm the renamed employee's generations appear (flat roots, no error) and the old name is gone |
+| 3 | Rename during a long `rteam chat` | ⏳ pending | Confirm `EMPLOYEE_BUSY` immediately and no directory change |
+| 4 | `COST` column in a real terminal | ⏳ pending | Check alignment/format with long model names and a `-` row for an error target |
+| 5 | Old chat overlay removal | ⏳ pending | Confirm `.rteam/runtime/chat/<old>` is gone and a new overlay is created under the new name |
+
+Boundaries: rename never rewrites sessions or `AGENTS.md`; the old name is gone
+(no alias); `locks/<old>` is kept forever; total cost is an estimate from
+`usage.cost`, not a provider bill.

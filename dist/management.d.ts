@@ -1,3 +1,4 @@
+import { type RenameEmployeeResult } from "./rename.js";
 import type { FireEmployeeInput, FireEmployeeResult, RecruitEmployeeInput, RecruitEmployeeResult, UpdateEmployeeInput, UpdateEmployeeResult } from "./types.js";
 /**
  * Company-level mutation (recruit/update/fire) lock policy.
@@ -26,6 +27,9 @@ export interface UpdateOptions extends ManagementLockOptions {
 export interface FireOptions extends ManagementLockOptions {
     now?: Date;
 }
+export interface RenameOptions extends ManagementLockOptions {
+    now?: Date;
+}
 /**
  * `recruit` only needs the company lock: the employee does not exist yet.
  */
@@ -42,4 +46,14 @@ export declare function updateEmployeeLocked(workspaceRoot: string, name: string
  * raised by the acquire step, i.e. before anything is deleted.
  */
 export declare function fireEmployeeLocked(workspaceRoot: string, name: string, input?: FireEmployeeInput, options?: FireOptions): Promise<FireEmployeeResult>;
+/**
+ * Hard-rename an employee. Unlike `update`/`fire` this never waits for the
+ * employee lock: a rename has to happen while the employee is idle, so a busy
+ * (or queued) employee fails immediately with `EMPLOYEE_BUSY` instead of
+ * queueing behind a long task.
+ *
+ * Lock order is company -> employee (non-blocking), so a rename can never
+ * deadlock against `delegate`/`compact`, which only take the employee lock.
+ */
+export declare function renameEmployeeLocked(workspaceRoot: string, oldName: string, newName: string, options?: RenameOptions): Promise<RenameEmployeeResult>;
 //# sourceMappingURL=management.d.ts.map
