@@ -10,6 +10,7 @@ import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
 import { parsePermissionAssignment } from "./permissions.js";
 import { recruitEmployee } from "./scaffold.js";
+import { formatConfiguredModel, formatConfiguredThinking, parseThinkingLevel, readConfiguredBehavior, } from "./thinking.js";
 import { chatEmployee } from "./chat.js";
 import { compactEmployee, consultMany, delegateEmployee, getEmployeeStatus, } from "./runtime.js";
 const VERSION = "0.1.0";
@@ -139,8 +140,9 @@ function runShow(args) {
     assertNoExtraPositionals(parsed.positionals, 1, showUsage());
     const root = companyRootFromCwd();
     const details = getEmployeeDetails(root, name);
+    const configured = readConfiguredBehavior(details.employee.settings);
     if (parsed.values.json) {
-        printJson(details);
+        printJson({ ...details, configured });
         return 0;
     }
     const employee = details.employee;
@@ -148,6 +150,8 @@ function runShow(args) {
     process.stdout.write(`Description: ${employee.metadata.description || "(none)"}\n`);
     process.stdout.write(`Active: ${employee.metadata.active ? "yes" : "no"}\n`);
     process.stdout.write(`Directory: ${employee.employeeDir}\n`);
+    process.stdout.write(`Configured model: ${formatConfiguredModel(configured)}\n`);
+    process.stdout.write(`Configured thinking: ${formatConfiguredThinking(configured)}\n`);
     process.stdout.write(`Current generation: ${employee.metadata.generation.current} (${employee.metadata.generation.currentFile})\n`);
     process.stdout.write(`Generations: ${details.generationCount} total\n`);
     process.stdout.write(`Permissions: ${formatPermissions(employee.metadata.permissions)}\n`);
@@ -187,6 +191,8 @@ const RECRUIT_USAGE = `Usage: rteam recruit <name> [options]
 Options:
   --description <text>          Employee description
   --model <provider/model>      Set default model
+  --thinking <level>            Set default thinking level
+                                (off, minimal, low, medium, high, xhigh, max)
   --permission <name=true>      delegate, consult, compact-self, compact-others, manage
   --tool-allow <name>           Add a tool (repeatable)
   --tool-deny <name>            Remove a tool (repeatable)
@@ -226,6 +232,7 @@ function runRecruit(args) {
     const parsed = parseCommand(args, {
         description: { type: "string" },
         model: { type: "string" },
+        thinking: { type: "string" },
         permission: { type: "string", multiple: true },
         "tool-allow": { type: "string", multiple: true },
         "tool-deny": { type: "string", multiple: true },
@@ -242,6 +249,7 @@ function runRecruit(args) {
     assertNoExtraPositionals(parsed.positionals, 1, RECRUIT_USAGE);
     const description = getString(parsed.values, "description");
     const model = getString(parsed.values, "model");
+    const thinking = getString(parsed.values, "thinking");
     const agentsFile = getString(parsed.values, "agents");
     const permissions = parsePermissions(getStrings(parsed.values, "permission"));
     const tools = toolPatchFromValues(parsed.values);
@@ -251,6 +259,7 @@ function runRecruit(args) {
         name,
         ...(description === undefined ? {} : { description }),
         ...(model === undefined ? {} : { model: parseModelSpec(model) }),
+        ...(thinking === undefined ? {} : { thinking: parseThinkingLevel(thinking) }),
         ...(permissions === undefined ? {} : { permissions }),
         ...(tools === undefined ? {} : { tools }),
         ...(skills === undefined ? {} : { skills }),
@@ -279,6 +288,9 @@ Options:
   --description <text>          Replace description
   --model <provider/model>      Set default model
   --clear-model                 Remove employee model override
+  --thinking <level>            Set default thinking level
+                                (off, minimal, low, medium, high, xhigh, max)
+  --clear-thinking              Remove employee thinking override
   --permission <name=true>      Change a permission
   --tool-allow <name>           Replace allow list (repeatable)
   --tool-deny <name>            Replace deny list (repeatable)
@@ -325,6 +337,8 @@ function runUpdate(args) {
         description: { type: "string" },
         model: { type: "string" },
         "clear-model": { type: "boolean" },
+        thinking: { type: "string" },
+        "clear-thinking": { type: "boolean" },
         permission: { type: "string", multiple: true },
         "tool-allow": { type: "string", multiple: true },
         "tool-deny": { type: "string", multiple: true },
@@ -343,8 +357,12 @@ function runUpdate(args) {
     if (parsed.values.model !== undefined && parsed.values["clear-model"] === true) {
         usageError("Use either --model or --clear-model, not both", UPDATE_USAGE);
     }
+    if (parsed.values.thinking !== undefined && parsed.values["clear-thinking"] === true) {
+        usageError("Use either --thinking or --clear-thinking, not both", UPDATE_USAGE);
+    }
     const description = getString(parsed.values, "description");
     const model = getString(parsed.values, "model");
+    const thinking = getString(parsed.values, "thinking");
     const agentsFile = getString(parsed.values, "agents");
     const installSkills = parseSkills(getStrings(parsed.values, "skill"));
     const removeSkills = getStrings(parsed.values, "remove-skill");
@@ -355,6 +373,8 @@ function runUpdate(args) {
         ...(description === undefined ? {} : { description }),
         ...(model === undefined ? {} : { model: parseModelSpec(model) }),
         ...(parsed.values["clear-model"] === true ? { model: null } : {}),
+        ...(thinking === undefined ? {} : { thinking: parseThinkingLevel(thinking) }),
+        ...(parsed.values["clear-thinking"] === true ? { thinking: null } : {}),
         ...(permissions === undefined ? {} : { permissions }),
         ...(tools === undefined ? {} : { tools }),
         ...(settings === undefined ? {} : { settings }),

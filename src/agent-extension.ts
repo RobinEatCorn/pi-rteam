@@ -24,6 +24,7 @@ import {
 } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
+import { parseThinkingLevel, readConfiguredBehavior } from "./thinking.js";
 import { checkProtectedToolCall } from "./guard.js";
 import { writeHandoff } from "./handoff.js";
 import {
@@ -150,6 +151,8 @@ const RTEAM_TOOL_SCHEMA: Record<string, unknown> = {
     description: { type: "string" },
     agentsMd: { type: "string" },
     model: { type: "string" },
+    thinking: { type: "string" },
+    clearThinking: { type: "boolean" },
     permissions: {
       type: "object",
       additionalProperties: { type: "boolean" },
@@ -334,10 +337,13 @@ function formatHistory(entries: GenerationInspection[]): string {
 
 function formatShow(details: ReturnType<typeof getEmployeeDetails>): Record<string, unknown> {
   const employee = details.employee;
+  const configured = readConfiguredBehavior(employee.settings);
   return {
     name: employee.metadata.name,
     description: employee.metadata.description,
     active: employee.metadata.active,
+    configuredModel: configured.model ?? null,
+    configuredThinking: configured.thinking ?? null,
     generation: employee.metadata.generation.current,
     currentFile: employee.metadata.generation.currentFile,
     permissions: employee.metadata.permissions,
@@ -633,6 +639,11 @@ export function createRteamAgentExtension(
       const tools = toolsParam(params);
       const modelSpec = stringParam(params, "model");
       const model = modelSpec === undefined ? undefined : parseModelSpec(modelSpec);
+      const thinkingSpec = stringParam(params, "thinking");
+      const thinking = thinkingSpec === undefined ? undefined : parseThinkingLevel(thinkingSpec);
+      if (booleanParam(params, "clearThinking") === true) {
+        throw new RteamError("INVALID_INPUT", "clearThinking is not supported for recruit");
+      }
       const result = operations.recruitEmployee(
         {
           name: target,
@@ -641,6 +652,7 @@ export function createRteamAgentExtension(
           ...(tools === undefined ? {} : { tools }),
           ...(agentsMd === undefined ? {} : { agentsMd }),
           ...(model === undefined ? {} : { model }),
+          ...(thinking === undefined ? {} : { thinking }),
         },
         { workspaceRoot: identity.workspaceRoot },
       );
@@ -669,6 +681,12 @@ export function createRteamAgentExtension(
       const tools = toolsParam(params);
       const modelSpec = stringParam(params, "model");
       const model = modelSpec === undefined ? undefined : parseModelSpec(modelSpec);
+      const thinkingSpec = stringParam(params, "thinking");
+      const clearThinking = booleanParam(params, "clearThinking") === true;
+      if (thinkingSpec !== undefined && clearThinking) {
+        throw new RteamError("INVALID_INPUT", "Use either thinking or clearThinking, not both");
+      }
+      const thinking = thinkingSpec === undefined ? undefined : parseThinkingLevel(thinkingSpec);
       const settings = params.settings;
       if (settings !== undefined && (typeof settings !== "object" || settings === null || Array.isArray(settings))) {
         throw new RteamError("INVALID_INPUT", "settings must be an object");
@@ -679,6 +697,8 @@ export function createRteamAgentExtension(
         ...(tools === undefined ? {} : { tools }),
         ...(agentsMd === undefined ? {} : { agentsMd }),
         ...(model === undefined ? {} : { model }),
+        ...(thinking === undefined ? {} : { thinking }),
+        ...(clearThinking ? { thinking: null } : {}),
         ...(settings === undefined ? {} : { settings: settings as Record<string, unknown> }),
       });
       return {
@@ -848,6 +868,7 @@ export function createRteamAgentExtension(
         "Use rteam action=delegate with target and task to hand work to another employee; results are returned synchronously.",
         "Use rteam action=consult with target and question for a one-shot answer that does not write to the target session.",
         "Use rteam action=compact with target=\"self\" to request self-compaction; in RPC tasks it runs at the task boundary.",
+        "Use rteam action=update with target and model/thinking to change an employee's configured model or thinking level (clearThinking removes the thinking override).",
         "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
       ],
       parameters: RTEAM_TOOL_SCHEMA,

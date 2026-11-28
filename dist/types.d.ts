@@ -1,3 +1,4 @@
+import type { ThinkingLevel } from "./thinking.js";
 /** Public data model for rteam Phase 1. */
 export declare const COMPANY_SCHEMA_VERSION: 1;
 export declare const EMPLOYEE_SCHEMA_VERSION: 1;
@@ -117,6 +118,11 @@ export interface RecruitEmployeeInput {
         provider?: string;
         modelId?: string;
     };
+    /**
+     * Writes `settings.defaultThinkingLevel`. When omitted, pi keeps its own
+     * per-model / global default resolution.
+     */
+    thinking?: ThinkingLevel;
     skills?: SkillInstallInput[];
 }
 export interface SkillInstallInput {
@@ -161,6 +167,11 @@ export interface UpdateEmployeeInput {
         provider?: string | null;
         modelId?: string | null;
     } | null;
+    /**
+     * Sets `settings.defaultThinkingLevel`; `null` removes the employee-level
+     * thinking override (the key is deleted, unlike `settings: { defaultThinkingLevel: null }`).
+     */
+    thinking?: ThinkingLevel | null;
     skills?: {
         install?: SkillInstallInput[];
         remove?: string[];

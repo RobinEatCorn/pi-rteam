@@ -156,3 +156,23 @@ test("recruit refuses an unsupported settings value", () => {
     workspace.cleanup();
   }
 });
+
+test("recruit writes defaultThinkingLevel only when thinking is provided", () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice", { thinking: "xhigh" });
+    const aliceSettings = readJson(join(loadEmployee(workspace.root, "alice").employeeDir, "settings.json"));
+    assert.equal(aliceSettings.defaultThinkingLevel, "xhigh");
+
+    recruitTestEmployee(workspace, "bob");
+    const bobSettings = readJson(join(loadEmployee(workspace.root, "bob").employeeDir, "settings.json"));
+    assert.equal("defaultThinkingLevel" in bobSettings, false);
+
+    assert.throws(
+      () => recruitTestEmployee(workspace, "carol", { thinking: "banana" as never }),
+      (error) => isRteamError(error) && error.code === "INVALID_INPUT",
+    );
+  } finally {
+    workspace.cleanup();
+  }
+});

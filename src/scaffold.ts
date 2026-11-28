@@ -38,6 +38,7 @@ import { validateEmployeeName, validateSkillName } from "./names.js";
 import { DEFAULT_PERMISSIONS, mergePermissions } from "./permissions.js";
 import { computeToolAllowlist, defaultToolConfig, mergeToolConfig, PI_DEFAULT_TOOL_NAMES as DEFAULT_TOOLS } from "./tools.js";
 import { employeePaths, loadEmployee } from "./employee.js";
+import { parseThinkingLevel } from "./thinking.js";
 import { randomBytes } from "node:crypto";
 
 export interface RecruitEmployeeOptions {
@@ -150,6 +151,11 @@ function modelSettings(model: RecruitEmployeeInput["model"]): Record<string, unk
   return result;
 }
 
+function thinkingSettings(thinking: RecruitEmployeeInput["thinking"]): Record<string, unknown> {
+  if (thinking === undefined) return {};
+  return { defaultThinkingLevel: parseThinkingLevel(thinking, "thinking") };
+}
+
 function validateStringArray(value: unknown, field: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) {
@@ -167,8 +173,9 @@ function validateInputSettings(value: unknown): Record<string, unknown> {
 }
 
 function buildInitialSettings(input: RecruitEmployeeInput): Record<string, unknown> {
-  const withModel = deepMerge(defaultEmployeeSettings(), modelSettings(input.model));
-  return deepMerge(withModel, validateInputSettings(input.settings));
+  const withBehavior = deepMerge(defaultEmployeeSettings(), modelSettings(input.model));
+  const withThinking = deepMerge(withBehavior, thinkingSettings(input.thinking));
+  return deepMerge(withThinking, validateInputSettings(input.settings));
 }
 
 function buildPermissions(input: Partial<EmployeePermissions> | undefined): EmployeePermissions {

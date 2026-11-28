@@ -11,6 +11,7 @@ import { validateEmployeeName, validateSkillName } from "./names.js";
 import { DEFAULT_PERMISSIONS, mergePermissions } from "./permissions.js";
 import { computeToolAllowlist, defaultToolConfig, mergeToolConfig, PI_DEFAULT_TOOL_NAMES as DEFAULT_TOOLS } from "./tools.js";
 import { employeePaths, loadEmployee } from "./employee.js";
+import { parseThinkingLevel } from "./thinking.js";
 import { randomBytes } from "node:crypto";
 export const RTEAM_AGENT_EXTENSION_FILE = "rteam-agent.ts";
 const RTEAM_GENERATED_MARKER = "@rteam-generated";
@@ -101,6 +102,11 @@ function modelSettings(model) {
         result.defaultModel = model.modelId;
     return result;
 }
+function thinkingSettings(thinking) {
+    if (thinking === undefined)
+        return {};
+    return { defaultThinkingLevel: parseThinkingLevel(thinking, "thinking") };
+}
 function validateStringArray(value, field) {
     if (value === undefined)
         return [];
@@ -118,8 +124,9 @@ function validateInputSettings(value) {
     return value;
 }
 function buildInitialSettings(input) {
-    const withModel = deepMerge(defaultEmployeeSettings(), modelSettings(input.model));
-    return deepMerge(withModel, validateInputSettings(input.settings));
+    const withBehavior = deepMerge(defaultEmployeeSettings(), modelSettings(input.model));
+    const withThinking = deepMerge(withBehavior, thinkingSettings(input.thinking));
+    return deepMerge(withThinking, validateInputSettings(input.settings));
 }
 function buildPermissions(input) {
     return mergePermissions({ ...DEFAULT_PERMISSIONS }, input);

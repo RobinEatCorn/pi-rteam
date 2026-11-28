@@ -7,6 +7,7 @@ import { removePresentationOverlay } from "./chat-presentation.js";
 import { mergePermissions } from "./permissions.js";
 import { computeToolAllowlist, mergeToolConfig } from "./tools.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension, installSkillFromDir, removeSkillFromEmployee } from "./scaffold.js";
+import { parseThinkingLevel, validateDefaultThinkingLevelSetting } from "./thinking.js";
 export function parseModelSpec(spec) {
     const trimmed = spec.trim();
     if (!trimmed)
@@ -78,7 +79,28 @@ function validateSettingsPatch(value) {
     if (!isPlainObject(value)) {
         throw new RteamError("INVALID_INPUT", "settings patch must be a JSON object");
     }
+    // `--setting defaultThinkingLevel=<level>` must not write an unreadable value
+    // that pi would silently ignore.
+    if ("defaultThinkingLevel" in value) {
+        validateDefaultThinkingLevelSetting(value.defaultThinkingLevel);
+    }
     return value;
+}
+function applyThinkingSetting(settings, thinking) {
+    if (thinking === undefined)
+        return { settings, changed: false };
+    const next = { ...settings };
+    if (thinking === null) {
+        if (!("defaultThinkingLevel" in next))
+            return { settings: next, changed: false };
+        delete next.defaultThinkingLevel;
+        return { settings: next, changed: true };
+    }
+    const level = parseThinkingLevel(thinking, "thinking");
+    if (next.defaultThinkingLevel === level)
+        return { settings: next, changed: false };
+    next.defaultThinkingLevel = level;
+    return { settings: next, changed: true };
 }
 export function updateEmployee(workspaceRoot, name, input, options = {}) {
     const employee = loadEmployee(workspaceRoot, name);
@@ -118,6 +140,13 @@ export function updateEmployee(workspaceRoot, name, input, options = {}) {
     nextSettings = modelResult.settings;
     if (modelResult.changed)
         changed.push("model");
+    const thinkingResult = applyThinkingSetting(nextSettings, input.thinking);
+    nextSettings = thinkingResult.settings;
+    if (thinkingResult.changed)
+        changed.push("thinking");
+    if (modelResult.changed || thinkingResult.changed) {
+        cacheInvalidation.push("Employee model/thinking override changed; running processes keep the previous value until their next chat/RPC start.");
+    }
     const allowlist = computeToolAllowlist({ settings: nextSettings, employeeTools: nextTools });
     if (allowlist.errors.length > 0) {
         throw new RteamError("INVALID_SETTINGS", `Invalid tool configuration: ${allowlist.errors.map((entry) => entry.message).join("; ")}`);

@@ -9,6 +9,7 @@ import {
   type RteamToolDefinition,
 } from "../src/agent-extension.js";
 import { agentExtensionIdentity } from "../src/scaffold.js";
+import { loadEmployee } from "../src/employee.js";
 import { updateEmployee } from "../src/operations.js";
 import { readCompactRequest } from "../src/compact-request.js";
 import { handoffPath } from "../src/handoff.js";
@@ -479,6 +480,58 @@ test("compact_self rejects JSON/print modes instead of silently downgrading", as
     assert.equal(result.isError, true);
     assert.match(result.content[0]?.text ?? "", /only available in TUI or RPC/);
   } finally {
+    workspace.cleanup();
+  }
+});
+
+test("rteam tool exposes thinking and clearThinking for recruit/update", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_GLOBAL_AGENT_DIR;
+  try {
+    recruitTestEmployee(workspace, "alice");
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    process.env.RTEAM_GLOBAL_AGENT_DIR = workspace.globalAgentDir;
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const parameters = harness.tool.parameters as { properties: Record<string, { type?: string }> };
+    assert.equal(parameters.properties.thinking?.type, "string");
+    assert.equal(parameters.properties.clearThinking?.type, "boolean");
+
+    const recruited = await invoke(
+      harness,
+      { action: "recruit", target: "carol", thinking: "high" },
+      fake.context,
+    );
+    assert.equal(recruited.isError, undefined, recruited.content[0]?.text);
+    assert.equal(loadEmployee(workspace.root, "carol").settings.defaultThinkingLevel, "high");
+
+    const updated = await invoke(harness, { action: "update", target: "carol", thinking: "max" }, fake.context);
+    assert.equal(updated.isError, undefined, updated.content[0]?.text);
+    assert.equal(loadEmployee(workspace.root, "carol").settings.defaultThinkingLevel, "max");
+    assert.match(updated.content[0]?.text ?? "", /thinking/);
+
+    const cleared = await invoke(harness, { action: "update", target: "carol", clearThinking: true }, fake.context);
+    assert.equal(cleared.isError, undefined, cleared.content[0]?.text);
+    assert.equal("defaultThinkingLevel" in loadEmployee(workspace.root, "carol").settings, false);
+
+    const invalid = await invoke(harness, { action: "update", target: "carol", thinking: "banana" }, fake.context);
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0]?.text ?? "", /Invalid thinking level/);
+
+    const conflict = await invoke(
+      harness,
+      { action: "update", target: "carol", thinking: "low", clearThinking: true },
+      fake.context,
+    );
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0]?.text ?? "", /not both/);
+
+    const shown = await invoke(harness, { action: "show", target: "carol" }, fake.context);
+    assert.equal(shown.isError, undefined);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_GLOBAL_AGENT_DIR;
+    else process.env.RTEAM_GLOBAL_AGENT_DIR = previous;
     workspace.cleanup();
   }
 });

@@ -8,6 +8,7 @@ export * from "./company.js";
 export * from "./generation.js";
 export * from "./employee.js";
 export * from "./scaffold.js";
+export * from "./thinking.js";
 export * from "./operations.js";
 export * from "./guard.js";
 export * from "./lock.js";

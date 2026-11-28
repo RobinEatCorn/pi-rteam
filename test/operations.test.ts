@@ -185,3 +185,76 @@ test("parseModelSpec accepts provider/model and bare model ids", () => {
   assert.deepEqual(parseModelSpec("deepseek-chat"), { modelId: "deepseek-chat" });
   assert.throws(() => parseModelSpec("  "), (error) => isRteamError(error) && error.code === "INVALID_INPUT");
 });
+
+test("update writes, replaces, and clears the thinking override", () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+
+    const set = updateEmployee(workspace.root, "alice", { thinking: "high" });
+    assert.equal(readJson(set.employee.settingsPath).defaultThinkingLevel, "high");
+    assert.ok(set.changed.includes("thinking"));
+    assert.ok(set.cacheInvalidation.some((message) => message.includes("model/thinking")));
+
+    // Re-setting the same level is a no-op and does not report a change.
+    const same = updateEmployee(workspace.root, "alice", { thinking: "high" });
+    assert.equal(same.changed.includes("thinking"), false);
+    assert.equal(same.cacheInvalidation.some((message) => message.includes("model/thinking")), false);
+
+    const replaced = updateEmployee(workspace.root, "alice", { thinking: "max" });
+    assert.equal(readJson(replaced.employee.settingsPath).defaultThinkingLevel, "max");
+
+    const cleared = updateEmployee(workspace.root, "alice", { thinking: null });
+    assert.equal("defaultThinkingLevel" in readJson(cleared.employee.settingsPath), false);
+    assert.ok(cleared.changed.includes("thinking"));
+
+    // Clearing an already-absent override reports nothing.
+    const clearedAgain = updateEmployee(workspace.root, "alice", { thinking: null });
+    assert.equal(clearedAgain.changed.includes("thinking"), false);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("update rejects invalid thinking values and settings patches", () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+    assert.throws(
+      () => updateEmployee(workspace.root, "alice", { thinking: "banana" as never }),
+      (error) => isRteamError(error) && error.code === "INVALID_INPUT",
+    );
+    assert.throws(
+      () => updateEmployee(workspace.root, "alice", { settings: { defaultThinkingLevel: "banana" } }),
+      (error) => isRteamError(error) && error.code === "INVALID_INPUT",
+    );
+    // null is an explicit "unset" that pi understands, and stays allowed.
+    const nulled = updateEmployee(workspace.root, "alice", { settings: { defaultThinkingLevel: null } });
+    assert.equal(readJson(nulled.employee.settingsPath).defaultThinkingLevel, null);
+    // model and thinking can be set together without interfering.
+    const both = updateEmployee(workspace.root, "alice", {
+      model: { provider: "p", modelId: "m" },
+      thinking: "low",
+    });
+    const settings = readJson(both.employee.settingsPath);
+    assert.equal(settings.defaultProvider, "p");
+    assert.equal(settings.defaultModel, "m");
+    assert.equal(settings.defaultThinkingLevel, "low");
+    assert.ok(both.changed.includes("model"));
+    assert.ok(both.changed.includes("thinking"));
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("show details expose the configured behavior", () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice", { model: { provider: "p", modelId: "m" }, thinking: "medium" });
+    const details = getEmployeeDetails(workspace.root, "alice");
+    assert.equal(details.employee.settings.defaultThinkingLevel, "medium");
+    assert.equal(details.employee.settings.defaultProvider, "p");
+  } finally {
+    workspace.cleanup();
+  }
+});
