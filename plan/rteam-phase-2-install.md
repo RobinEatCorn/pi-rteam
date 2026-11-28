@@ -5,6 +5,7 @@
 > **D1 已确认：A。** `pi install` 不承担 rteam CLI 的安装职责；CLI 通过 npm/tarball 安装。
 > 本计划只规划安装/分发，不改变 Phase 1 已确认的运行语义。
 > 任务组 2 实施报告：`plan/rteam-phase-2-task-group-2-report.md`。
+> 任务组 3 实施报告：`plan/rteam-phase-2-task-group-3-report.md`。
 
 ---
 
