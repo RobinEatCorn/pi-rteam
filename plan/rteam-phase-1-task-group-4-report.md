@@ -5,6 +5,7 @@
 > 对应提交：`a744a73`（`feat: implement rteam phase 1 task group 4`）。
 > 运行环境：Linux，Node.js 24.16.0，pi 1.7.0。
 > 范围：员工侧 `rteam-agent` 扩展、`rteam` 工具、权限矩阵、调用方身份、`compact_self` 安全点/task-boundary 路径、路径保护 hook、wrapper 生成与刷新。
+> 任务组 5 已完成：自动 compaction 的 RPC supervisor 与 TUI 转生见 `plan/rteam-phase-1-task-group-5-report.md`。
 
 ---
 
@@ -486,7 +487,7 @@ write/edit 通过 realpath 完整覆盖；bash 只做启发式，避免把 shell
 
 ## 10. 已知限制与未完成项
 
-### 10.1 任务组 5 未完成
+### 10.1 任务组 5（后续已完成；以下为任务组 4 交付时的状态）
 
 - 非交互 delegate 的自动 compaction supervisor：监听 `compaction_end`、必要时中断/续跑、每个 auto compact 事件创建一代。
 - TUI 自动 threshold compaction 的每个事件一代策略。

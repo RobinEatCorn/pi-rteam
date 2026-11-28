@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { resolve } from "node:path";
 import type { LoadedEmployee } from "./types.js";
@@ -61,6 +60,7 @@ function runTui(
   employee: LoadedEmployee,
   tools: string[],
   options: ChatOptions,
+  initialPrompt?: string,
 ): Promise<TuiExit> {
   const piCommand = options.piCommand ??
     (process.env.RTEAM_PI_BIN ? [process.env.RTEAM_PI_BIN] : ["pi"]);
@@ -78,6 +78,7 @@ function runTui(
     session,
     "--tools",
     tools.join(","),
+    ...(initialPrompt === undefined ? [] : ["--", initialPrompt]),
   ];
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -168,6 +169,7 @@ export async function chatEmployee(
   const handle = await lock.acquire();
   const maxRestarts = options.maxRestarts ?? 8;
   let restarts = 0;
+  let initialPrompt: string | undefined;
   try {
     for (;;) {
       const employee = loadEmployee(workspaceRoot, targetName);
@@ -181,7 +183,8 @@ export async function chatEmployee(
       const tools = allowlistFor(employee);
       removeHandoff(employee.employeeDir);
       removeCompactRequest(employee.employeeDir);
-      const exit = await runTui(employee, tools, options);
+      const exit = await runTui(employee, tools, options, initialPrompt);
+      initialPrompt = undefined;
       const handoff = readHandoff(employee.employeeDir);
 
       if (!handoff) {
@@ -228,14 +231,14 @@ export async function chatEmployee(
         newIndex: oldGeneration + 1,
       });
       if (handoff.compactionId !== undefined && handoff.compactionId !== built.compactionId) {
-        rmSync(built.absolutePath, { force: true });
-        throw new RteamError(
-          "HANDOFF_INVALID",
-          `Handoff compaction ${handoff.compactionId} does not match new generation ${built.compactionId}`,
+        process.stderr.write(
+          `rteam: warning: handoff compaction ${handoff.compactionId} is not the latest compaction ` +
+            `${built.compactionId}; using the latest compaction for generation ${built.record.index}\n`,
         );
       }
       commitGeneration(workspaceRoot, targetName, built);
       removeHandoff(employee.employeeDir);
+      initialPrompt = handoff.continueWith;
       restarts += 1;
     }
   } finally {

@@ -100,6 +100,116 @@ test("delegate consumes a compact_self request at the task boundary", async () =
   }
 });
 
+test("delegate creates a generation at a mid-run automatic compaction and continues", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const log = join(workspace.root, "auto-mid.log");
+    const result = await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "Finish the multi-step task" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_AUTO_COMPACT: "mid", FAKE_PI_REPLY: "MID-CONTINUE-OK" }),
+        timeoutMs: 5_000,
+      },
+    );
+    assert.equal(result.text, "MID-CONTINUE-OK");
+    assert.equal(result.generation, 2);
+    assert.equal(result.restarts, 1);
+    assert.equal(result.compactions, 1);
+    assert.match(result.sessionFile, /sessions[\/]gen-0002\.jsonl$/);
+    assert.match(readFileSync(result.sessionFile, "utf8"), /FAKE-AUTO-COMPACTION-SUMMARY/);
+    assert.equal(existsSync(recruited.sessionFile), true);
+    const starts = readLog(log).filter((entry) => entry.event === "start");
+    assert.equal(starts.length, 2);
+    assert.notEqual(starts[0]?.session, starts[1]?.session);
+    assert.match(String(starts[1]?.session), /gen-0002\.jsonl$/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate creates a generation for a post-run automatic compaction", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const log = join(workspace.root, "auto-post.log");
+    const result = await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "Complete once" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_AUTO_COMPACT: "post", FAKE_PI_REPLY: "POST-DONE" }),
+        timeoutMs: 5_000,
+      },
+    );
+    assert.equal(result.text, "POST-DONE");
+    assert.equal(result.generation, 2);
+    assert.equal(result.restarts, 0);
+    assert.equal(result.compactions, 1);
+    assert.match(result.sessionFile, /gen-0002\.jsonl$/);
+    assert.equal(existsSync(recruited.sessionFile), true);
+    const starts = readLog(log).filter((entry) => entry.event === "start");
+    assert.equal(starts.length, 1);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate treats overflow willRetry compaction as a safe-point restart", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+    const log = join(workspace.root, "auto-overflow.log");
+    const result = await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "Recover from overflow" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(log, { FAKE_PI_AUTO_COMPACT: "overflow", FAKE_PI_REPLY: "OVERFLOW-OK" }),
+        timeoutMs: 5_000,
+      },
+    );
+    assert.equal(result.text, "OVERFLOW-OK");
+    assert.equal(result.generation, 2);
+    assert.equal(result.restarts, 1);
+    assert.equal(result.compactions, 1);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate stops at the configured generation restart limit", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+    await assert.rejects(
+      delegateEmployee(
+        workspace.root,
+        "alice",
+        { task: "Keep compacting forever" },
+        {
+          piCommand: [process.execPath, FAKE_PI],
+          env: fakeEnv(join(workspace.root, "auto-limit.log"), {
+            FAKE_PI_AUTO_COMPACT: "mid",
+            FAKE_PI_REPLY: "LIMIT-OK",
+          }),
+          timeoutMs: 5_000,
+          maxRestarts: 0,
+        },
+      ),
+      (error) => isRteamError(error) && error.code === "TASK_FAILED" && /maximum of 0 generation restarts/.test(error.message),
+    );
+    assert.equal(joinedCurrent(workspace.root).endsWith("gen-0002.jsonl"), true);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
 test("delegate rejects inactive employees and provider failures", async () => {
   const workspace = makeWorkspace();
   try {
@@ -275,14 +385,20 @@ test("chat restarts the TUI after a handoff and advances one generation", async 
     const marker = join(workspace.root, "tui-marker");
     const result = await chatEmployee(workspace.root, "alice", {
       piCommand: [process.execPath, FAKE_PI],
-      env: fakeEnv(log, { FAKE_PI_TUI_HANDOFF: "1", FAKE_PI_TUI_MARKER: marker }),
+      env: fakeEnv(log, {
+        FAKE_PI_TUI_HANDOFF: "1",
+        FAKE_PI_TUI_MARKER: marker,
+        FAKE_PI_TUI_CONTINUE: "CONTINUE-AFTER-COMPACT",
+      }),
       maxRestarts: 2,
     });
     assert.equal(result.exitCode, 0);
     assert.equal(result.restarts, 1);
     assert.equal(result.generation, 2);
     const entries = readLog(log);
-    assert.equal(entries.filter((entry) => entry.event === "start" && entry.mode !== "rpc").length, 2);
+    const tuiStarts = entries.filter((entry) => entry.event === "start" && entry.mode !== "rpc");
+    assert.equal(tuiStarts.length, 2);
+    assert.ok((tuiStarts[1]?.args as string[]).includes("CONTINUE-AFTER-COMPACT"));
     const current = joinedCurrent(workspace.root);
     assert.match(readFileSync(current, "utf8"), /"type":"compaction"/);
   } finally {

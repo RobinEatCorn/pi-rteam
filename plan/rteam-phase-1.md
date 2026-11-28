@@ -5,7 +5,8 @@
 > 探查报告：`plan/rteam-phase-1-probe-report.md`（任务组 1 已完成并确认）
 > 实施报告（任务组 2/3）：`plan/rteam-phase-1-task-groups-2-3-report.md`
 > 实施报告（任务组 4）：`plan/rteam-phase-1-task-group-4-report.md`
-> 当前阶段：任务组 4 已完成；任务组 5 尚未开始。任务组 1 的部分残余验证项仍待任务组 5 复验。
+> 实施报告（任务组 5）：`plan/rteam-phase-1-task-group-5-report.md`
+> 当前阶段：任务组 4、5 已完成；任务组 6（文档与验收）尚未完成。任务组 1 的部分残余验证项已随任务组 5 复验，仍有少量真实模型/UI 组合项。
 
 ---
 
@@ -199,7 +200,7 @@
 - **残余验证项**（不阻塞任务组 2，但必须在任务组 3/4/5 实现前完成）：
   - [ ] RPC 模式下员工扩展调用 `ctx.compact()` 的真实行为：在安全点调度、compaction 完成、handoff、shutdown、supervisor/wrapper 续跑/重启。
   - [x] 严格 `--tools` allowlist 与员工扩展工具的兼容性：1.7.0 真实 delegate 已用生成扩展 + `--tools` 调用 `rteam action=list` 并成功返回；`rteam` 仍由核心强制加入。
-  - [ ] 每个 compact 事件一代在 TUI 中的多次重启路径：`session_compact` → 最近安全点 handoff → 新代 → 自动继续；确认不会丢失当前任务。
+  - [x] 每个 compact 事件一代在 TUI 中的多次重启路径：`session_compact` → 最近安全点 handoff → 新代 → 自动继续；真实 TUI 已验证 gen3 → gen4 → gen5。
   - [ ] RPC `consult` 临时 session 的最终消息提取、UI 自动拒绝、临时文件清理。
   - [ ] 若以上任一项失败，按第 3 节汇报，不擅自改变宏观决策。
 
@@ -288,7 +289,7 @@
   - [x] 用 fake `pi` 脚本做 CLI/RPC 运行器测试，避免测试依赖真实模型。
 - **实现位置（2026-11）**：`src/rpc.ts`、`src/lock.ts`、`src/runtime.ts`、`src/chat.ts`、`src/handoff.ts`、`src/generation-builder.ts`，CLI 路由在 `src/cli.ts`；测试在 `test/rpc.test.ts`、`test/lock.test.ts`、`test/runtime.test.ts`、`test/generation-builder.test.ts`、`test/cli.test.ts`。
 - **验证**：`npm run typecheck` 通过；`npm test` 全部通过；真实 pi 1.7.0 RPC `get_state`/`get_session_stats` 验证通过。
-- **说明**：B2 代际构造器已提前实现，供 `compact` 和 `chat` handoff 使用；非交互 `delegate` 的自动 compact supervisor 仍属于任务组 5。
+- **说明**：B2 代际构造器已提前实现，供 `compact` 和 `chat` handoff 使用；非交互 `delegate` 的自动 compact supervisor 已在任务组 5 完成。
 
 - **验收标准**：
   - 人类可以完成 recruit → delegate → consult → compact → history → chat 的完整闭环；
@@ -334,7 +335,7 @@
   - [x] 为权限矩阵、action 分发、路径保护、安全点 compact 写测试。
 - **实现位置（2026-11）**：`src/agent-extension.ts`（员工侧工具/权限/安全点/路径 hook）、`src/scaffold.ts`（生成并刷新每员工 wrapper）、`src/compact-request.ts`（RPC 任务边界 compact request）、`src/runtime.ts`（delegate 消费请求并创建新代）、`src/guard.ts`（write/edit realpath + bash 尽力启发式）；测试在 `test/agent-extension.test.ts`、`test/guard.test.ts`、`test/runtime.test.ts`、`test/scaffold.test.ts`。
 - **验证**：`npm run typecheck` 通过；`npm test` 71 项通过；真实 pi 1.7.0 员工扩展已通过 RPC 和 TUI 调用 `rteam action=list`，通过真实 `delegate`/`consult` action 完成嵌套调用，并验证 write 到 `.rteam` 被 `tool_call` hook 拦截。TUI 安全点 handoff 由单测覆盖，`rteam chat` 的代际重启由 fake TUI 覆盖。
-- **实现说明（D2）**：TUI 中 `compact_self` 在 `turn_end` 调用 `ctx.compact()`，`session_compact` 后写 handoff 并 shutdown；RPC/delegate 中工具只写 `sessions/compact-request.json`，由 `rteam delegate` 在当前任务 settle 后用 RPC `compact` 消费并创建新代。这是任务组 1 D2 的推荐路径（任务边界 compact），不是从 JSON `ctx.compact()` 静默降级；D2 仍需用户最终确认。任务组 5 的 supervisor 将扩展到自动 compact 和任务续跑。
+- **实现说明（D2）**：TUI 中 `compact_self` 在 `turn_end` 调用 `ctx.compact()`，`session_compact` 后写 handoff 并 shutdown；RPC/delegate 中工具只写 `sessions/compact-request.json`，由 `rteam delegate` 在当前任务 settle 后用 RPC `compact` 消费并创建新代。这是任务组 1 D2 的推荐路径（任务边界 compact），不是从 JSON `ctx.compact()` 静默降级；D2 仍需用户最终确认。任务组 5 的 supervisor 已扩展到自动 compact 和任务续跑。
 - **验收标准**：
   - 员工可以调用 `rteam delegate/consult` 并拿到结果；
   - 员工可以 `compact_self`，在安全点创建新代，且不会破坏同一个员工的并发任务；
@@ -344,9 +345,10 @@
 
 ---
 
-### 📦 任务组 5：代际转生与自动续跑
+### ✅ 任务组 5：代际转生与自动续跑
 
 - **难度评级**：⭐⭐⭐ [困难]
+- **状态**：已完成（2026-11）。
 - **目标**：实现“每个 compact 事件创建一代 + 安全点立即转生”，包括非交互任务续跑和交互 TUI 重启。
 - **具体行动项**：
   - [x] 实现 B2 generation 文件构造器（任务组 3 提前完成）：
@@ -362,7 +364,7 @@
     - 新代加入 generations 列表；
     - current pointer 原子更新；
     - 失败时回滚，不丢失旧代。
-  - [ ] 实现非交互 RPC supervisor 代际切换：
+  - [x] 实现非交互 RPC supervisor 代际切换：
     - 监听 `compaction_end`；
     - 判断 `willRetry` / `agent_end` 是否已出现；
     - 在安全点结束当前 RPC 子进程（必要时 `abort` + 关闭 stdin）；
@@ -370,32 +372,47 @@
     - 以“session 已 compact，继续原任务”重新 prompt；
     - 合并最终结果，调用方仍只看到一次 delegate 返回；
     - 每个 compact 事件都创建一代；设置最大代数/最大重启次数。
-  - [ ] 实现交互 chat 代际切换：
+  - [x] 实现交互 chat 代际切换：
     - 扩展在 `session_compact` 后的最近安全点写 handoff；
     - 请求进程退出；
     - `rteam chat` 检测 handoff，创建新代并自动重启 TUI；
     - 每个 compact 事件一代；支持多次重启；
     - 终端状态正确恢复。
-  - [ ] 处理自动 compact：
+  - [x] 处理自动 compact：
     - 默认关闭；
     - 员工配置可开启；
     - 开启后仍走同一安全点转生路径。
-  - [ ] 处理 overflow recovery 触发的 compact：
+  - [x] 处理 overflow recovery 触发的 compact：
     - 探查确认关闭自动 compact 后 `length`/overflow 不触发 compaction；
     - 将其作为失败返回，或在员工开启自动 compact 时走转生路径。
-  - [ ] 实现崩溃恢复：
+  - [x] 实现崩溃恢复：
     - 半写的 generation 文件不生效；
     - current pointer 指向缺失文件时回退到上一代并报错；
     - stale lock 自动清理。
-  - [ ] 集成测试：模拟 compact 事件 → 新代创建 → 任务续跑/聊天重启。
+  - [x] 集成测试：模拟 compact 事件 → 新代创建 → 任务续跑/聊天重启。
+- **实现位置（2026-11）**：
+  - `src/runtime.ts`：`runSupervisedPrompt`、delegate 代际循环、usage 合并、compact request 与自动 compact 的边界处理；
+  - `src/rpc.ts`：`resultSince` 供安全点中断后构造 partial run result；
+  - `src/agent-extension.ts`：自动 compaction handoff、`continueWith`、`ctx.abort` 防止连续 compaction 竞态；
+  - `src/chat.ts`：读取 handoff、创建新代、把 continuation prompt 作为下一次 TUI 的初始消息；
+  - `src/employee.ts`：current generation 缺失时回退并原子修复 pointer；
+  - `src/handoff.ts`：`continueWith` 字段；
+  - `src/cli.ts`：`delegate --max-generations`。
+- **验证**：
+  - `npm test` 79 项通过；`npm run typecheck` 通过；`npm run build` 通过。
+  - fake-pi 集成覆盖：mid-run compaction → gen2 + continuation；post-run compaction → gen2；overflow `willRetry` → safe-point restart；最大重启上限；TUI 自动 compaction handoff 与 continuation。
+  - 真实 pi 1.7.0 + `deepseek/deepseek-flash`：auto compaction 的 RPC delegate 从 gen1 生成 gen2（mid-run），最终 run 的 post-run compaction 生成 gen3；单次 delegate `restarts=1`、最终只返回一次答复。
+  - 真实 TUI + `deepseek/deepseek-flash`：`rteam chat` 在一次会话中连续经历 gen3 → gen4 → gen5，每次自动 compaction 都创建一个新代，重启后 continuation prompt 继续任务，`/quit` exit 0。
+  - current pointer 缺失测试：删除 gen2 文件后 `loadEmployee` 回退到 gen1，写入 warning 与 `runtime.lastError`，旧代文件保留。
+- **说明**：mid-run compaction 在 `compaction_end` 安全点 abort 当前 run，B2 建新代，再用 continuation prompt 重启；post-run compaction 在 `compaction_end` 先捕获已完成的最终答复，再 abort、建代并返回，不重启、不重复答复。TUI 自动 compaction 在 extension 的 `session_compact` 事件写 handoff，并调用 `ctx.abort()` 阻止同一 run 内继续产生多个 compaction；`rteam chat` 根据 handoff 建代并传入 continuation prompt。D2 仍未由用户显式确认，但实现沿用任务组 4 的推荐路径。
+- **已知边界**：若同一个 RPC stdout chunk 中已经排队了多个成功的 post-run compaction 事件，supervisor 观察到第一个时只能基于最新 compaction 提交一个新代；真实 pi 的 post-run compaction 是串行且耗时的，正常路径不会触发该竞态。mid-run 路径按每个事件重启。该边界记录在任务组 5 报告中。
+
 - **验收标准**：
   - 每个实际 compact 事件都产生一个新 session 文件，旧文件保留；
   - 新代上下文正确，能继续原任务；
   - 调用方不会收到重复的两次最终答复；
   - 崩溃或中断不会丢失旧代或破坏 current pointer；
   - 连续 compact 不会无限重启（有上限和明确错误）。
-
----
 
 ### 📦 任务组 6：文档、示例与验收
 

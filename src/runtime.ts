@@ -14,7 +14,9 @@ import { getLockStatus, createEmployeeLock } from "./lock.js";
 import { buildAndCommitGeneration, type BuiltGeneration } from "./generation-builder.js";
 import {
   RpcProcess,
+  type RpcCompactionEvent,
   type RpcCompactionResult,
+  type RpcEventRecord,
   type RpcRunResult,
   type RpcSessionStats,
   type RpcState,
@@ -28,6 +30,8 @@ export interface TaskRunnerOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   lockTimeoutMs?: number;
+  /** Maximum mid-task generation restarts. Defaults to 8. */
+  maxRestarts?: number;
   onWait?: (elapsedMs: number) => void;
 }
 
@@ -47,6 +51,8 @@ export interface DelegateResult {
   sessionFile: string;
   generation: number;
   compactions: number;
+  /** Number of mid-task generation restarts performed by the supervisor. */
+  restarts: number;
   /** True when a compact_self request was consumed at the task boundary. */
   compactSelf?: boolean;
   /** Present when a compact_self request was consumed but failed. */
@@ -114,6 +120,7 @@ export interface ConsultManyResult {
 }
 
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
+const DEFAULT_MAX_GENERATION_RESTARTS = 8;
 
 function assertActive(employee: LoadedEmployee): void {
   if (!employee.metadata.active) {
@@ -199,6 +206,210 @@ Question:
 ${input.question.trim()}`;
 }
 
+function addRpcUsage(target: RpcUsage, usage: RpcUsage): void {
+  target.input += usage.input;
+  target.output += usage.output;
+  target.cacheRead += usage.cacheRead;
+  target.cacheWrite += usage.cacheWrite;
+  target.totalTokens += usage.totalTokens;
+  target.cost += usage.cost;
+}
+
+function successfulCompactions(run: RpcRunResult): RpcCompactionEvent[] {
+  return run.compactions.filter((event) => event.result !== undefined && event.aborted !== true);
+}
+
+function continuationMessage(input: DelegateInput, generation: number): string {
+  return `Your session was compacted at a safe point and moved to rteam generation ${generation}.
+
+Continue the original delegated task from where it left off. Do not repeat work that is already complete. The original task was:
+
+${input.task.trim()}
+
+Expected output:
+${(input.expectedOutput ?? "Complete the task and reply with a concise report describing what you changed, what you verified, and any blockers.").trim()}
+
+Work autonomously. When finished, send a final report to the caller.`;
+}
+
+interface SupervisedRunResult {
+  result: RpcRunResult;
+  /** True when the run was deliberately aborted at a compaction safe point. */
+  interrupted: boolean;
+  /** True when the compaction happened after agent_end and the task was complete. */
+  terminal: boolean;
+}
+
+/**
+ * Run one prompt while watching for automatic compaction. Every successful
+ * compaction ends the run at that safe point so the caller can build one
+ * generation. Mid-run events are followed by a continuation; post-run events
+ * capture the completed final answer and terminate without restarting.
+ */
+async function runSupervisedPrompt(
+  rpc: RpcProcess,
+  message: string,
+  options: TaskRunnerOptions,
+): Promise<SupervisedRunResult> {
+  if (options.signal?.aborted) {
+    throw new RteamError("TASK_ABORTED", "RPC prompt was aborted before it started");
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS;
+  const started = Date.now();
+  const startSeq = rpc.events.length;
+  const debug = process.env.RTEAM_DEBUG_SUPERVISOR === "1";
+  const debugLog = (...values: unknown[]): void => {
+    if (debug) process.stderr.write(`rteam:supervisor ${values.map(String).join(" ")}\n`);
+  };
+  debugLog("start", startSeq, timeoutMs);
+  const settledWaiter = rpc.waitForEvent((event) => event.type === "agent_settled", {
+    afterSeq: startSeq,
+    timeoutMs,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+
+  let accepted: { disposition: string };
+  try {
+    accepted = await rpc.prompt(message, Math.min(30_000, timeoutMs));
+  } catch (error) {
+    settledWaiter.cancel();
+    void settledWaiter.promise.catch(() => undefined);
+    await rpc.abort().catch(() => undefined);
+    throw error;
+  }
+  debugLog("prompt-response", accepted.disposition, rpc.events.length, Date.now() - started);
+  if (accepted.disposition === "handled") {
+    settledWaiter.cancel();
+    void settledWaiter.promise.catch(() => undefined);
+    return {
+      result: rpc.resultSince("handled", startSeq, Date.now() - started, undefined),
+      interrupted: false,
+      terminal: false,
+    };
+  }
+
+  // Start at the event cursor from before the prompt. If a pre-prompt
+  // compaction arrived before the prompt response was observed, treat it as a
+  // safe-point restart rather than silently skipping it.
+  let cursor = startSeq;
+  let settledEvent: RpcEventRecord | undefined;
+  let interrupted = false;
+  let terminal = false;
+  let terminalResult: RpcRunResult | undefined;
+  try {
+    for (;;) {
+      const elapsed = Date.now() - started;
+      const remaining = timeoutMs - elapsed;
+      if (remaining <= 0) {
+        throw new RteamError("RPC_TIMEOUT", `Task timed out after ${timeoutMs}ms`, { hint: rpc.stderr });
+      }
+      const compactionWaiter = rpc.waitForEvent((event) => event.type === "compaction_end", {
+        afterSeq: cursor,
+        timeoutMs: remaining,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      });
+      const compactionPromise = compactionWaiter.promise.then((event) => ({
+        kind: "compaction" as const,
+        event,
+      }));
+      const settlePromise = settledWaiter.promise.then((event) => ({
+        kind: "settled" as const,
+        event,
+      }));
+
+      let winner: { kind: "compaction"; event: RpcEventRecord } | { kind: "settled"; event: RpcEventRecord };
+      try {
+        winner = await Promise.race([compactionPromise, settlePromise]);
+      } catch (error) {
+        compactionWaiter.cancel();
+        void compactionWaiter.promise.catch(() => undefined);
+        throw error;
+      }
+
+      if (winner.kind === "settled") {
+        settledEvent = winner.event;
+        compactionWaiter.cancel();
+        void compactionWaiter.promise.catch(() => undefined);
+        break;
+      }
+
+      const event = winner.event as RpcCompactionEvent;
+      const index = rpc.events.indexOf(winner.event);
+      cursor = index >= 0 ? index + 1 : rpc.events.length;
+      debugLog(
+        "compaction",
+        "index=" + String(index),
+        "reason=" + String(event.reason),
+        "result=" + String(event.result !== undefined),
+        "aborted=" + String(event.aborted),
+        "error=" + String(event.errorMessage),
+        "willRetry=" + String(event.willRetry),
+        "events=" + String(rpc.events.length),
+      );
+      if (event.result === undefined || event.aborted === true || event.errorMessage !== undefined) {
+        continue;
+      }
+      const agentEndSeen = rpc.events
+        .slice(startSeq, index >= 0 ? index : rpc.events.length)
+        .some((entry) => entry.type === "agent_end");
+      // Every successful compaction ends this run at the safe point. The
+      // caller either restarts with a continuation (mid-run) or commits the
+      // final answer and stops (post-run).
+      debugLog("agentEndSeen", agentEndSeen, "terminal=", agentEndSeen && event.willRetry !== true);
+      interrupted = true;
+      terminal = agentEndSeen && event.willRetry !== true;
+      if (terminal) {
+        // The final assistant response already exists. Capture it before
+        // aborting so an aborted synthetic message cannot replace it.
+        terminalResult = rpc.resultSince(
+          accepted.disposition === "started" || accepted.disposition === "queued"
+            ? accepted.disposition
+            : "unknown",
+          startSeq,
+          Date.now() - started,
+          undefined,
+        );
+        terminalResult.aborted = false;
+      }
+      try {
+        await rpc.abort();
+      } catch (error) {
+        throw error;
+      }
+      if (!terminal) {
+        try {
+          settledEvent = await settledWaiter.promise;
+        } catch (error) {
+          throw error;
+        }
+      } else {
+        // The abort still has to settle the RPC process before the caller
+        // closes it; an exit is also acceptable for this terminal path.
+        await settledWaiter.promise.catch(() => undefined);
+      }
+      break;
+    }
+  } catch (error) {
+    await rpc.abort().catch(() => undefined);
+    throw error;
+  }
+
+  return {
+    result:
+      terminalResult ??
+      rpc.resultSince(
+        accepted.disposition === "started" || accepted.disposition === "queued"
+          ? accepted.disposition
+          : "unknown",
+        startSeq,
+        Date.now() - started,
+        settledEvent,
+      ),
+    interrupted,
+    terminal,
+  };
+}
+
 function assertRunSucceeded(target: string, run: RpcRunResult): string {
   if (run.aborted) {
     throw new RteamError("TASK_ABORTED", `Task for "${target}" was aborted`);
@@ -234,7 +445,7 @@ export async function delegateEmployee(
   let rpc: RpcProcess | undefined;
   try {
     // Reload after acquiring the lock: the employee may have been updated while queued.
-    const employee = loadEmployee(workspaceRoot, targetName);
+    let employee = loadEmployee(workspaceRoot, targetName);
     assertActive(employee);
     try {
       // A request left by a crashed prior run must not be applied to this task.
@@ -242,44 +453,144 @@ export async function delegateEmployee(
     } catch {
       // Invalid stale requests are ignored here; a fresh tool call will rewrite it.
     }
-    const tools = allowlistFor(employee);
     const started = Date.now();
-    rpc = new RpcProcess(rpcOptions(employee, tools, options));
     const from = input.from?.trim() || "human";
-    const run = await rpc.promptAndSettle(delegateMessage(input, from), {
-      timeoutMs: options.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    });
-    const text = assertRunSucceeded(targetName, run);
-
+    const maxRestarts = options.maxRestarts ?? DEFAULT_MAX_GENERATION_RESTARTS;
+    if (!Number.isSafeInteger(maxRestarts) || maxRestarts < 0) {
+      throw new RteamError("INVALID_INPUT", "maxRestarts must be a non-negative integer");
+    }
+    let prompt = delegateMessage(input, from);
+    let totalUsage: RpcUsage = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: 0,
+    };
+    let totalCompactions = 0;
+    let restarts = 0;
     let sessionFile = employee.currentGenerationPath;
     let generation = employee.metadata.generation.current;
-    let compactions = run.compactions.length;
-    let compactSelf = false;
-    let compactError: string | undefined;
-    let request: ReturnType<typeof readCompactRequest>;
-    try {
-      request = readCompactRequest(employee.employeeDir);
-    } catch (error) {
-      compactError = asErrorMessage(error);
-      removeCompactRequest(employee.employeeDir);
-      request = undefined;
-    }
-    if (request) {
-      try {
-        await rpc.compact({
-          timeoutMs: options.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS,
-        });
-        await rpc.close();
+    let finalRun: RpcRunResult | undefined;
+    let finalCompactionCommitted = false;
+    let terminalCompaction = false;
+
+    for (;;) {
+      const tools = allowlistFor(employee);
+      const active = new RpcProcess(rpcOptions(employee, tools, options));
+      rpc = active;
+      const supervised = await runSupervisedPrompt(active, prompt, options);
+      addRpcUsage(totalUsage, supervised.result.usage);
+      totalCompactions += successfulCompactions(supervised.result).length;
+
+      if (supervised.interrupted) {
+        await active.close();
+        rpc = undefined;
         const oldGeneration = employee.metadata.generation.current;
         const committed = buildAndCommitGeneration({
           workspaceRoot,
           employeeName: targetName,
           newIndex: oldGeneration + 1,
         });
+        employee = committed.employee;
         sessionFile = committed.built.absolutePath;
-        generation = committed.employee.metadata.generation.current;
-        compactions += 1;
+        generation = employee.metadata.generation.current;
+        if (supervised.terminal) {
+          finalRun = supervised.result;
+          finalCompactionCommitted = true;
+          terminalCompaction = true;
+          break;
+        }
+        restarts += 1;
+        if (restarts > maxRestarts) {
+          throw new RteamError(
+            "TASK_FAILED",
+            `Employee "${targetName}" exceeded the maximum of ${maxRestarts} generation restarts`,
+          );
+        }
+        prompt = continuationMessage(input, generation);
+        continue;
+      }
+
+      finalRun = supervised.result;
+      break;
+    }
+
+    if (!finalRun) {
+      throw new RteamError("TASK_FAILED", `Task for "${targetName}" did not produce a run result`);
+    }
+
+    let finalRpc: RpcProcess | undefined = rpc;
+    const uiWarnings = [...(finalRpc?.uiWarnings ?? [])];
+    const finalPostCompactions = successfulCompactions(finalRun);
+
+    let compactSelf = false;
+    let compactError: string | undefined;
+    let request: ReturnType<typeof readCompactRequest>;
+    try {
+      request = readCompactRequest(employee.employeeDir);
+    } catch (error) {
+      // Invalid requests are reported but never block an otherwise successful task.
+      compactError = asErrorMessage(error);
+      process.stderr.write(`rteam: warning: ${compactError}\n`);
+      removeCompactRequest(employee.employeeDir);
+      request = undefined;
+    }
+
+    if (terminalCompaction && request) {
+      // The post-run auto-compaction already satisfies a compact_self request.
+      compactSelf = true;
+      removeCompactRequest(employee.employeeDir);
+      request = undefined;
+    }
+
+    if (finalPostCompactions.length > 0 && !finalCompactionCommitted) {
+      if (!finalRpc) {
+        throw new RteamError("RPC_EXITED", "Cannot commit post-run compaction after the RPC process closed");
+      }
+      await finalRpc.close();
+      finalRpc = undefined;
+      rpc = undefined;
+      const oldGeneration = employee.metadata.generation.current;
+      const committed = buildAndCommitGeneration({
+        workspaceRoot,
+        employeeName: targetName,
+        newIndex: oldGeneration + 1,
+      });
+      employee = committed.employee;
+      sessionFile = committed.built.absolutePath;
+      generation = employee.metadata.generation.current;
+      // Post-run auto-compaction already compacted the session; a pending
+      // compact_self request is satisfied by that event.
+      if (request) {
+        compactSelf = true;
+        removeCompactRequest(employee.employeeDir);
+        request = undefined;
+      }
+    }
+
+    if (request) {
+      try {
+        if (!finalRpc) {
+          throw new RteamError("RPC_EXITED", "Cannot consume compact request after the RPC process closed");
+        }
+        await finalRpc.compact({
+          timeoutMs: options.timeoutMs ?? DEFAULT_TASK_TIMEOUT_MS,
+        });
+        await finalRpc.close();
+        finalRpc = undefined;
+        rpc = undefined;
+        const oldGeneration = employee.metadata.generation.current;
+        const committed = buildAndCommitGeneration({
+          workspaceRoot,
+          employeeName: targetName,
+          newIndex: oldGeneration + 1,
+        });
+        employee = committed.employee;
+        sessionFile = committed.built.absolutePath;
+        generation = employee.metadata.generation.current;
+        totalCompactions += 1;
         compactSelf = true;
       } catch (error) {
         const message = asErrorMessage(error);
@@ -292,20 +603,22 @@ export async function delegateEmployee(
       }
     }
 
+    const text = assertRunSucceeded(targetName, finalRun);
     return {
       target: targetName,
       from,
       text,
-      usage: run.usage,
-      ...(run.stopReason === undefined ? {} : { stopReason: run.stopReason }),
-      aborted: run.aborted,
+      usage: totalUsage,
+      ...(finalRun.stopReason === undefined ? {} : { stopReason: finalRun.stopReason }),
+      aborted: finalRun.aborted,
       sessionFile,
       generation,
-      compactions,
+      compactions: totalCompactions,
+      restarts,
       ...(compactSelf ? { compactSelf } : {}),
       ...(compactError === undefined ? {} : { compactError }),
       elapsedMs: Date.now() - started,
-      uiWarnings: [...rpc.uiWarnings],
+      uiWarnings,
     };
   } finally {
     await rpc?.close().catch(() => undefined);

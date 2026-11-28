@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { isRteamError } from "../src/errors.js";
@@ -80,6 +80,37 @@ test("commitGeneration archives old and advances current pointer atomically", ()
     assert.equal(updated.metadata.generation.generations[1]?.status, "current");
     assert.equal(updated.metadata.generation.generations[1]?.parentFile, "sessions/gen-0001.jsonl");
     assert.equal(loadEmployee(workspace.root, "alice").metadata.generation.current, 2);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("loadEmployee falls back when the current generation file disappears", () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    sessionLines(workspace.root, recruited.sessionFile);
+    const oldRecord = recruited.employee.metadata.generation.generations[0];
+    assert.ok(oldRecord);
+    const built = buildGenerationFromCompaction({
+      employeeDir: recruited.employee.employeeDir,
+      workspaceRoot: workspace.root,
+      oldSessionPath: recruited.sessionFile,
+      oldRecord,
+      newIndex: 2,
+    });
+    commitGeneration(workspace.root, "alice", built);
+    rmSync(built.absolutePath);
+    assert.equal(existsSync(built.absolutePath), false);
+
+    const recovered = loadEmployee(workspace.root, "alice");
+    assert.equal(recovered.metadata.generation.current, 1);
+    assert.equal(recovered.metadata.generation.currentFile, "sessions/gen-0001.jsonl");
+    assert.match(recovered.currentGenerationPath, /gen-0001\.jsonl$/);
+    assert.equal(recovered.metadata.generation.generations[0]?.status, "current");
+    assert.equal(recovered.metadata.generation.generations[1]?.status, "archived");
+    assert.ok(recovered.warnings.some((warning) => warning.code === "generation-fallback"));
+    assert.match(recovered.metadata.runtime?.lastError?.message ?? "", /fell back to generation 1/);
   } finally {
     workspace.cleanup();
   }

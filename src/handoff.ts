@@ -9,6 +9,8 @@ export interface HandoffRecord {
   ok: boolean;
   reason?: string;
   compactionId?: string;
+  /** Prompt to submit in the restarted TUI when a run was interrupted. */
+  continueWith?: string;
   at?: string | number;
   error?: string;
 }
@@ -35,6 +37,9 @@ export function readHandoff(employeeDir: string): HandoffRecord | undefined {
   if (record.compactionId !== undefined && typeof record.compactionId !== "string") {
     throw new RteamError("HANDOFF_INVALID", `${path}.compactionId must be a string`);
   }
+  if (record.continueWith !== undefined && typeof record.continueWith !== "string") {
+    throw new RteamError("HANDOFF_INVALID", `${path}.continueWith must be a string`);
+  }
   if (record.error !== undefined && typeof record.error !== "string") {
     throw new RteamError("HANDOFF_INVALID", `${path}.error must be a string`);
   }
@@ -45,6 +50,7 @@ export function readHandoff(employeeDir: string): HandoffRecord | undefined {
     ok: record.ok,
     ...(typeof record.reason === "string" ? { reason: record.reason } : {}),
     ...(typeof record.compactionId === "string" ? { compactionId: record.compactionId } : {}),
+    ...(typeof record.continueWith === "string" ? { continueWith: record.continueWith } : {}),
     ...(typeof record.at === "string" || typeof record.at === "number" ? { at: record.at } : {}),
     ...(typeof record.error === "string" ? { error: record.error } : {}),
   };

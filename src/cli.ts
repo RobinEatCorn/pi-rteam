@@ -514,6 +514,7 @@ Options:
   --expected <text>        Expected output or completion criteria
   --timeout <seconds>      Run timeout (default: 600)
   --lock-timeout <seconds> Maximum time to wait for the employee lock
+  --max-generations <n>    Maximum automatic generation restarts (default: 8)
   --json`;
 
 async function runDelegate(args: string[]): Promise<number> {
@@ -525,6 +526,7 @@ async function runDelegate(args: string[]): Promise<number> {
       expected: { type: "string" },
       timeout: { type: "string" },
       "lock-timeout": { type: "string" },
+      "max-generations": { type: "string" },
     },
     DELEGATE_USAGE,
   );
@@ -538,6 +540,11 @@ async function runDelegate(args: string[]): Promise<number> {
   if (task === undefined || task.trim().length === 0) usageError("Missing --task", DELEGATE_USAGE);
   const timeoutMs = parseTimeoutSeconds(getString(parsed.values, "timeout"));
   const lockTimeoutMs = parseTimeoutSeconds(getString(parsed.values, "lock-timeout"), 0);
+  const maxRestarts = parsePositiveInteger(
+    getString(parsed.values, "max-generations"),
+    8,
+    "Maximum generations",
+  );
   const from = getString(parsed.values, "from") ?? "human";
   const expectedOutput = getString(parsed.values, "expected");
   const root = companyRootFromCwd();
@@ -556,6 +563,7 @@ async function runDelegate(args: string[]): Promise<number> {
         },
         {
           timeoutMs,
+          maxRestarts,
           ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
           onWait: lockWaitNotice(target),
         },

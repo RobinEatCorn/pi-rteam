@@ -15,7 +15,12 @@ import {
 } from "./types.js";
 import { RteamError, asErrorMessage } from "./errors.js";
 import { companyPaths } from "./company.js";
-import { readJsonFile, readTextFile, readTextFileIfExists } from "./fs-utils.js";
+import {
+  readJsonFile,
+  readTextFile,
+  readTextFileIfExists,
+  writeJsonAtomicSync,
+} from "./fs-utils.js";
 import { assertGenerationFile } from "./names.js";
 import { validateEmployeeName } from "./names.js";
 import { validatePermissions } from "./permissions.js";
@@ -241,6 +246,81 @@ function validateSettings(value: unknown, path: string): Record<string, unknown>
   return value as Record<string, unknown>;
 }
 
+interface CurrentGenerationRecovery {
+  metadata: EmployeeMetadata;
+  message: string;
+}
+
+/**
+ * If employee.json points at a missing or invalid generation, move the
+ * current pointer back to the newest usable generation. The broken record is
+ * retained as archived so its file can be restored later. This prevents a
+ * crash between generation-file creation and pointer update from bricking the
+ * employee.
+ */
+function recoverCurrentGeneration(
+  paths: EmployeePaths,
+  metadata: EmployeeMetadata,
+): CurrentGenerationRecovery | undefined {
+  const current = metadata.generation.current;
+  const currentRecord = metadata.generation.generations.find((record) => record.index === current);
+  if (!currentRecord) return undefined;
+  const currentPath = resolve(paths.employeeDir, currentRecord.file);
+  if (existsSync(currentPath)) return undefined;
+
+  const candidates = [...metadata.generation.generations]
+    .filter((record) => record.index !== current)
+    .sort((left, right) => right.index - left.index);
+  const fallback = candidates.find((record) => {
+    const inspection = inspectGeneration(paths.employeeDir, record);
+    return inspection.exists && inspection.valid;
+  });
+  if (!fallback) {
+    throw new RteamError(
+      "GENERATION_MISSING",
+      `Current generation file is missing or invalid: ${currentPath}`,
+      { hint: "No other valid generation is available; restore a session file or repair employee.json." },
+    );
+  }
+
+  const now = new Date().toISOString();
+  const message =
+    `Current generation ${current} (${currentRecord.file}) is missing or invalid; ` +
+    `fell back to generation ${fallback.index} (${fallback.file})`;
+  const generations = metadata.generation.generations.map((record) => {
+    if (record.index === current) return { ...record, status: "archived" as const, archivedAt: now };
+    if (record.index === fallback.index) {
+      const currentRecordCopy = { ...record, status: "current" as const };
+      delete currentRecordCopy.archivedAt;
+      return currentRecordCopy;
+    }
+    return record;
+  });
+  const updated = validateEmployeeMetadata({
+    ...metadata,
+    updatedAt: now,
+    generation: {
+      current: fallback.index,
+      currentFile: fallback.file,
+      generations,
+    },
+    runtime: {
+      ...(metadata.runtime ?? {}),
+      lastError: { message, at: now },
+    },
+  });
+  try {
+    writeJsonAtomicSync(paths.metadataPath, updated, { overwrite: true, mode: 0o600 });
+  } catch (error) {
+    throw new RteamError(
+      "GENERATION_INVALID",
+      `Could not repair current generation pointer for ${paths.employeeDir}: ${asErrorMessage(error)}`,
+      { cause: error },
+    );
+  }
+  return { metadata: updated, message };
+}
+
 export function loadEmployee(workspaceRoot: string, name: string): LoadedEmployee {
   const paths = employeePaths(workspaceRoot, name);
   if (!existsSync(paths.employeeDir)) {
@@ -248,7 +328,10 @@ export function loadEmployee(workspaceRoot: string, name: string): LoadedEmploye
       hint: "Use `rteam list` to see employees.",
     });
   }
-  const metadata = readEmployeeMetadata(paths.employeeDir, paths.employeeDir.split(/[\\/]/).pop());
+  let metadata = readEmployeeMetadata(paths.employeeDir, paths.employeeDir.split(/[\\/]/).pop());
+  const recovery = recoverCurrentGeneration(paths, metadata);
+  const recoveryWarning = recovery?.message;
+  if (recovery) metadata = recovery.metadata;
   const settings = existsSync(paths.settingsPath)
     ? validateSettings(readJsonFile(paths.settingsPath), paths.settingsPath)
     : {};
@@ -261,6 +344,13 @@ export function loadEmployee(workspaceRoot: string, name: string): LoadedEmploye
     );
   }
   const warnings = [];
+  if (recoveryWarning !== undefined) {
+    warnings.push({
+      severity: "warning" as const,
+      code: "generation-fallback",
+      message: recoveryWarning,
+    });
+  }
   if (!existsSync(paths.agentsPath)) {
     warnings.push({
       severity: "warning" as const,

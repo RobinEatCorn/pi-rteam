@@ -459,12 +459,12 @@ export class RpcProcess {
     if (accepted.disposition === "handled") {
       waiter.cancel();
       void waiter.promise.catch(() => undefined);
-      return this.buildRunResult("handled", startSeq, Date.now() - started, undefined);
+      return this.resultSince("handled", startSeq, Date.now() - started, undefined);
     }
 
     try {
       const settled = await waiter.promise;
-      return this.buildRunResult(
+      return this.resultSince(
         accepted.disposition === "started" || accepted.disposition === "queued"
           ? accepted.disposition
           : "unknown",
@@ -727,7 +727,12 @@ export class RpcProcess {
     return tail.length === 0 ? "" : tail.slice(-2_000);
   }
 
-  private buildRunResult(
+  /**
+   * Build a run result from already-seen events. The supervisor uses this to
+   * keep partial usage after intentionally aborting a run at a compaction
+   * safe point.
+   */
+  resultSince(
     disposition: RpcRunResult["disposition"],
     startSeq: number,
     elapsedMs: number,

@@ -4,7 +4,7 @@
 > 日期：2026-11-28。
 > 运行环境：Linux，Node.js 24.16.0，pi 1.7.0。
 > 对应提交：`d9f36a8`（任务组 2）、`f137ef4`（任务组 3）。
-> 本报告只详细覆盖任务组 2/3；任务组 4 已于同日晚些时候完成（员工侧 `rteam-agent` 扩展），任务组 5 的自动 compact supervisor 仍未实现。
+> 本报告只详细覆盖任务组 2/3；任务组 4 已于同日晚些时候完成（员工侧 `rteam-agent` 扩展），任务组 5 的自动 compact supervisor 也已完成（见 `plan/rteam-phase-1-task-group-5-report.md`）。
 
 ---
 
@@ -795,7 +795,7 @@ npm run build       ✅ dist/cli.js
 - `tool_call` 路径保护 hook 尚未安装到实际扩展；`guard.ts` 已提供函数。
 - 员工身份环境变量已经由 RPC/TUI 设置，但扩展还没有消费它们。
 
-### 11.2 任务组 5 未完成
+### 11.2 任务组 5（后续已完成；以下为任务组 2/3 交付时的状态）
 
 - 非交互 `delegate` 在自动 compaction 时不会自动创建新代；当前 RPC 会继续完成同一个 run，compaction 留在当前代。
 - `compact_self` 的安全点调度、handoff 和 supervisor 转生未实现。

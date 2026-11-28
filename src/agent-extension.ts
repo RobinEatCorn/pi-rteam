@@ -57,6 +57,9 @@ export interface RteamAgentOperations {
   fireEmployee: typeof fireEmployee;
 }
 
+const AUTO_CONTINUE_PROMPT =
+  "Your rteam session was compacted at a safe point and moved to a new generation. Continue the current task from where it left off. Do not repeat work that is already complete.";
+
 const DEFAULT_OPERATIONS: RteamAgentOperations = {
   loadEmployee,
   listEmployees,
@@ -92,6 +95,7 @@ export interface RteamToolContext {
     onComplete?: (result: unknown) => void;
     onError?: (error: Error) => void;
   }): void;
+  abort?(): void;
   shutdown(): void;
 }
 
@@ -166,6 +170,7 @@ const RTEAM_TOOL_SCHEMA: Record<string, unknown> = {
     timeoutSeconds: { type: "number" },
     lockTimeoutSeconds: { type: "number" },
     concurrency: { type: "number" },
+    maxGenerations: { type: "number" },
   },
   required: ["action"],
 };
@@ -232,9 +237,14 @@ function oneTargetOf(params: Record<string, unknown>, fallback: string, field = 
 function runnerOptions(params: Record<string, unknown>, signal?: AbortSignal): TaskRunnerOptions {
   const timeoutMs = secondsToMs(numberParam(params, "timeoutSeconds"), "timeoutSeconds");
   const lockTimeoutMs = secondsToMs(numberParam(params, "lockTimeoutSeconds"), "lockTimeoutSeconds");
+  const maxRestarts = numberParam(params, "maxGenerations");
+  if (maxRestarts !== undefined && (!Number.isSafeInteger(maxRestarts) || maxRestarts < 1)) {
+    throw new RteamError("INVALID_INPUT", "maxGenerations must be a positive integer");
+  }
   return {
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(lockTimeoutMs === undefined ? {} : { lockTimeoutMs }),
+    ...(maxRestarts === undefined ? {} : { maxRestarts }),
     ...(signal === undefined ? {} : { signal }),
   };
 }
@@ -366,6 +376,10 @@ export function createRteamAgentExtension(
   const now = options.now ?? (() => new Date());
   let pendingSelfCompact = false;
   let compactInFlight = false;
+  let agentRunActive = false;
+  let agentEndSeen = false;
+  let handoffWritten = false;
+  let lastInputText: string | undefined;
   let api: RteamPiApi | undefined;
 
   function appendRequest(mode: "rpc" | "tui", requestId: string): void {
@@ -382,7 +396,9 @@ export function createRteamAgentExtension(
 
   function writeHandoffResult(
     ctx: RteamToolContext,
-    record: { ok: true; reason: string; compactionId?: string } | { ok: false; error: string },
+    record:
+      | { ok: true; reason: string; compactionId?: string; continueWith?: string }
+      | { ok: false; error: string },
   ): void {
     if (!managedHandoff()) {
       ctx.ui.notify(
@@ -715,19 +731,81 @@ export function createRteamAgentExtension(
       triggerSelfCompaction(ctx as RteamToolContext);
     });
 
+    pi.on("input", async (event: any) => {
+      if (typeof event?.text === "string" && event.text.trim().length > 0) {
+        lastInputText = event.text.trim().slice(0, 8_000);
+      }
+    });
+
+    pi.on("agent_start", async () => {
+      agentRunActive = true;
+      agentEndSeen = false;
+    });
+
+    pi.on("agent_end", async () => {
+      agentEndSeen = true;
+    });
+
     pi.on("agent_settled", async (_event: any, ctx: any) => {
       triggerSelfCompaction(ctx as RteamToolContext);
+      agentRunActive = false;
+      agentEndSeen = false;
     });
 
     pi.on("session_compact", async (event: any, ctx: any) => {
-      if (!compactInFlight) return;
+      const selfCompact = compactInFlight;
       compactInFlight = false;
+      if (ctx.mode !== "tui") return;
+      if (!managedHandoff()) {
+        if (selfCompact) {
+          (ctx as RteamToolContext).ui.notify(
+            "rteam: compaction completed; continuing in this session.",
+            "info",
+          );
+        }
+        return;
+      }
+      if (handoffWritten) return;
+      handoffWritten = true;
       const compactionId =
         typeof event?.compactionEntry?.id === "string" ? event.compactionEntry.id : undefined;
-      writeHandoffResult(ctx as RteamToolContext, {
+      const reason =
+        selfCompact
+          ? "self"
+          : typeof event?.reason === "string" && event.reason.length > 0
+            ? event.reason
+            : "auto";
+      // Mid-run threshold/overflow compaction must continue the current task
+      // after the wrapper restarts the TUI. A post-run compaction already has
+      // its final response, so restart without submitting another prompt.
+      const prePromptCompaction =
+        !selfCompact &&
+        !agentRunActive &&
+        (event?.reason === "threshold" || event?.reason === "overflow") &&
+        lastInputText !== undefined;
+      const continueWith =
+        selfCompact || (agentRunActive && !agentEndSeen)
+          ? AUTO_CONTINUE_PROMPT
+          : prePromptCompaction
+            ? `${AUTO_CONTINUE_PROMPT}\n\nCurrent user request:\n${lastInputText}`
+            : undefined;
+      const toolContext = ctx as RteamToolContext;
+      // An automatic compaction can be followed by more auto-compactions
+      // before the shutdown request takes effect. Abort the current run so the
+      // handoff compaction is the latest entry when the wrapper builds the
+      // next generation.
+      if (!selfCompact) {
+        try {
+          toolContext.abort?.();
+        } catch {
+          // The wrapper will still rebuild from the latest compaction.
+        }
+      }
+      writeHandoffResult(toolContext, {
         ok: true,
-        reason: "compact",
+        reason,
         ...(compactionId === undefined ? {} : { compactionId }),
+        ...(continueWith === undefined ? {} : { continueWith }),
       });
     });
 
@@ -752,6 +830,10 @@ export function createRteamAgentExtension(
     pi.on("session_shutdown", async () => {
       pendingSelfCompact = false;
       compactInFlight = false;
+      agentRunActive = false;
+      agentEndSeen = false;
+      handoffWritten = false;
+      lastInputText = undefined;
     });
 
     pi.registerTool({

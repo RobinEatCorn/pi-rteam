@@ -124,8 +124,13 @@ test("CLI full loop with a fake pi: delegate, consult, compact, status, chat", (
 
     result = run(root, ["delegate", "alice", "--task", "do the thing", "--json"], env);
     assert.equal(result.status, 0, result.stderr);
-    const delegated = JSON.parse(result.stdout) as Array<{ result: { text: string } }>;
+    const delegated = JSON.parse(result.stdout) as Array<{ result: { text: string; restarts: number } }>;
     assert.equal(delegated[0]?.result.text, "CLI-FAKE-OK");
+    assert.equal(delegated[0]?.result.restarts, 0);
+
+    result = run(root, ["delegate", "alice", "--task", "x", "--max-generations", "0"], env);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /Maximum generations must be a positive integer/);
 
     result = run(root, ["consult", "alice", "--question", "what now?", "--json"], env);
     assert.equal(result.status, 0, result.stderr);

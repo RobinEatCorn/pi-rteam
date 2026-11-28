@@ -39,6 +39,49 @@ function writeCompactRequest() {
   fs.renameSync(tmp, target);
   log({ event: "compact-request", target });
 }
+function hasCompaction() {
+  return readSessionEntries().some((entry) => entry.type === "compaction");
+}
+function appendAutoCompaction() {
+  const entries = readSessionEntries();
+  const last = entries.filter((entry) => entry.type !== "session").at(-1);
+  const first = entries.find((entry) => entry.type !== "session");
+  const id = `fakeauto-${process.pid}-${Date.now().toString(36)}`;
+  const compaction = {
+    type: "compaction",
+    id,
+    parentId: last?.id ?? null,
+    timestamp: new Date().toISOString(),
+    summary: "FAKE-AUTO-COMPACTION-SUMMARY",
+    firstKeptEntryId: first?.id ?? id,
+    tokensBefore: 100,
+    details: {},
+  };
+  if (session) fs.appendFileSync(session, `${JSON.stringify(compaction)}\n`);
+  log({ event: "auto-compaction", id, session });
+  return compaction;
+}
+function emitAutoCompaction(send, reason = "threshold", willRetry = false) {
+  const compaction = appendAutoCompaction();
+  send({
+    type: "compaction_start",
+    reason,
+  });
+  send({
+    type: "compaction_end",
+    reason,
+    result: {
+      summary: compaction.summary,
+      firstKeptEntryId: compaction.firstKeptEntryId,
+      tokensBefore: compaction.tokensBefore,
+      estimatedTokensAfter: 20,
+      details: {},
+    },
+    aborted: false,
+    willRetry,
+  });
+}
+
 function writeHandoff() {
   const target = handoffPath();
   if (!target) return;
@@ -50,6 +93,7 @@ function writeHandoff() {
     ok: true,
     reason: "fake-tui-compact",
     ...(compaction?.id ? { compactionId: compaction.id } : {}),
+    ...(process.env.FAKE_PI_TUI_CONTINUE ? { continueWith: process.env.FAKE_PI_TUI_CONTINUE } : {}),
     at: Date.now(),
   })}\n`, { mode: 0o600 });
   fs.renameSync(tmp, target);
@@ -135,7 +179,41 @@ if (mode !== "rpc") {
       return;
     }
     const delay = promptMode === "slow" ? Number(process.env.FAKE_PI_PROMPT_DELAY ?? 1000) : 10;
+    const autoMode = process.env.FAKE_PI_AUTO_COMPACT;
     running = true;
+    if (autoMode && !hasCompaction()) {
+      if (autoMode === "mid") {
+        setTimeout(() => {
+          if (!running) return;
+          emitAutoCompaction(send, "threshold", false);
+          // If no supervisor aborts, settle after a short delay so a broken
+          // test still fails with a clear result rather than hanging.
+          setTimeout(() => {
+            if (running) settle(process.env.FAKE_PI_REPLY ?? "FAKE-MID-NO-ABORT");
+          }, 500);
+        }, delay);
+        return;
+      }
+      if (autoMode === "post") {
+        setTimeout(() => {
+          if (!running) return;
+          send(assistant(process.env.FAKE_PI_REPLY ?? "FAKE-POST-DONE"));
+          send({ type: "agent_end", messages: [] });
+          emitAutoCompaction(send, "threshold", false);
+          running = false;
+          send({ type: "agent_settled", aborted: false });
+        }, delay);
+        return;
+      }
+      if (autoMode === "overflow") {
+        setTimeout(() => {
+          if (!running) return;
+          send({ type: "agent_end", messages: [] });
+          emitAutoCompaction(send, "overflow", true);
+        }, delay);
+        return;
+      }
+    }
     setTimeout(() => {
       if (!running) return;
       settle(process.env.FAKE_PI_REPLY ?? `FAKE-OK:${String(command.message ?? "").slice(0, 40)}`);

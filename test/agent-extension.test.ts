@@ -101,6 +101,7 @@ function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
   const compactions: unknown[] = [];
   const notifications: string[] = [];
   let shutdowns = 0;
+  let aborts = 0;
   const context: RteamToolContext = {
     mode,
     cwd,
@@ -112,6 +113,9 @@ function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
     compact(options) {
       compactions.push(options);
     },
+    abort() {
+      aborts += 1;
+    },
     shutdown() {
       shutdowns += 1;
     },
@@ -122,6 +126,9 @@ function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
     notifications,
     get shutdowns() {
       return shutdowns;
+    },
+    get aborts() {
+      return aborts;
     },
   };
 }
@@ -335,6 +342,102 @@ test("compact_self in TUI runs at turn_end and writes a managed handoff", async 
       fake.context,
     );
     assert.equal(fake.shutdowns, 1);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_HANDOFF_PATH;
+    else process.env.RTEAM_HANDOFF_PATH = previous;
+    workspace.cleanup();
+  }
+});
+
+test("automatic mid-run compaction writes a continuation handoff", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_HANDOFF_PATH;
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const handoff = handoffPath(recruited.employee.employeeDir);
+    process.env.RTEAM_HANDOFF_PATH = handoff;
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("tui");
+
+    await fire(harness, "agent_start", {}, fake.context);
+    await fire(
+      harness,
+      "session_compact",
+      { compactionEntry: { id: "auto-1" }, reason: "threshold", willRetry: false },
+      fake.context,
+    );
+    assert.equal(fake.shutdowns, 1);
+    assert.equal(fake.aborts, 1);
+    const record = JSON.parse(readFileSync(handoff, "utf8")) as Record<string, unknown>;
+    assert.equal(record.ok, true);
+    assert.equal(record.reason, "threshold");
+    assert.equal(record.compactionId, "auto-1");
+    assert.match(String(record.continueWith), /Continue the current task/);
+
+    await fire(
+      harness,
+      "session_compact",
+      { compactionEntry: { id: "auto-2" }, reason: "threshold" },
+      fake.context,
+    );
+    assert.equal(fake.shutdowns, 1);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_HANDOFF_PATH;
+    else process.env.RTEAM_HANDOFF_PATH = previous;
+    workspace.cleanup();
+  }
+});
+
+test("pre-prompt automatic compaction carries the pending user request forward", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_HANDOFF_PATH;
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const handoff = handoffPath(recruited.employee.employeeDir);
+    process.env.RTEAM_HANDOFF_PATH = handoff;
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("tui");
+
+    await fire(harness, "input", { text: "Read the big file and summarize it." }, fake.context);
+    await fire(
+      harness,
+      "session_compact",
+      { compactionEntry: { id: "pre-1" }, reason: "threshold", willRetry: false },
+      fake.context,
+    );
+    assert.equal(fake.shutdowns, 1);
+    const record = JSON.parse(readFileSync(handoff, "utf8")) as Record<string, unknown>;
+    assert.match(String(record.continueWith), /Read the big file and summarize it\./);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_HANDOFF_PATH;
+    else process.env.RTEAM_HANDOFF_PATH = previous;
+    workspace.cleanup();
+  }
+});
+
+test("post-run automatic compaction restarts without a continuation prompt", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_HANDOFF_PATH;
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const handoff = handoffPath(recruited.employee.employeeDir);
+    process.env.RTEAM_HANDOFF_PATH = handoff;
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("tui");
+
+    await fire(harness, "agent_start", {}, fake.context);
+    await fire(harness, "agent_end", { messages: [] }, fake.context);
+    await fire(
+      harness,
+      "session_compact",
+      { compactionEntry: { id: "post-1" }, reason: "threshold", willRetry: false },
+      fake.context,
+    );
+    assert.equal(fake.shutdowns, 1);
+    const record = JSON.parse(readFileSync(handoff, "utf8")) as Record<string, unknown>;
+    assert.equal(record.ok, true);
+    assert.equal(record.continueWith, undefined);
+    assert.equal(record.reason, "threshold");
   } finally {
     if (previous === undefined) delete process.env.RTEAM_HANDOFF_PATH;
     else process.env.RTEAM_HANDOFF_PATH = previous;
