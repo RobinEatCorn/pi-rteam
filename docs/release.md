@@ -74,9 +74,14 @@ Clean Git clone:
 TMP="$(mktemp -d)"
 git clone <this-repository> "$TMP/rteam"
 PREFIX="$(mktemp -d)"
-npm install -g --prefix "$PREFIX" "git+file://$TMP/rteam"
+npm install -g --prefix "$PREFIX" --install-links=true "git+file://$TMP/rteam"
 "$PREFIX/bin/rteam" --version
 ```
+
+`--install-links=true` is needed for a local `git+file://` URL on npm versions
+that otherwise treat file URLs as links (verified with npm 11.13.0). It forces
+npm to pack the Git checkout instead of leaving a symlink into its cache. A
+remote `git+https://` install does not need this flag.
 
 The Git check must be run against a commit that contains `dist/`. Do not build
 inside the clone before installing; the point of the check is that the committed
