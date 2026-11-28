@@ -246,6 +246,10 @@ rteam does **not** provide:
     alice/
       queue/
       held/
+  runtime/
+    chat/
+      alice/
+        v1-<hash8>/        # stable shadow agentDir for `rteam chat`
 ```
 
 The employee directory is a normal pi `agentDir` profile. It can be opened
@@ -262,6 +266,13 @@ generation management; use that only for inspection.
 `employee.json` is authoritative. Do not copy an `employee.json` template over a
 generated profile. `rteam show`, `rteam update`, and the core data layer keep its
 generation pointer consistent.
+
+`.rteam/runtime/chat/<employee>/v1-<hash8>/` is a generated, per-operator shadow
+`agentDir` used only by `rteam chat` when the operator has display preferences to
+inherit (see [Chat presentation inheritance](#chat-presentation-inheritance)). It
+is not part of the employee profile: do not commit it, edit it, or copy it into
+`employees/`. The path is stable because pi's resume hint points at it; delete it
+only when you no longer need old resume commands (`rteam fire --purge` removes it).
 
 ---
 
@@ -401,6 +412,8 @@ when the recent-history setting is larger than the session; adjust
 
 ```text
 --max-restarts <n>            default 8
+--global-agent-dir <dir>      operator presentation/credential source (default: ~/.pi/agent)
+--no-user-settings            disable operator presentation inheritance
 --json                        print a summary after the TUI exits
 ```
 
@@ -410,6 +423,11 @@ TUI writes `sessions/handoff.json` after a successful compaction; `rteam chat`
 builds the next generation, removes the handoff, and restarts. Set
 `RTEAM_ALLOW_NON_TTY=1` only for test harnesses; a normal non-TTY invocation
 fails clearly.
+
+By default `chat` inherits the operator's display/interaction settings through a
+stable shadow `agentDir` (see [Chat presentation inheritance](#chat-presentation-inheritance)).
+`--no-user-settings` restores the pre-Phase-3 behavior: chat runs directly on the
+employee profile, with no overlay.
 
 `status` options:
 
@@ -521,10 +539,16 @@ pi --mode rpc \
 The TUI uses the same arguments without `--mode rpc`. The process cwd is the
 workspace root.
 
+There is one Phase 3 exception: when the operator has display preferences to
+inherit, `rteam chat` replaces `--agent-dir <employeeDir>` with a stable shadow
+`agentDir` (`.rteam/runtime/chat/<employee>/v1-<hash8>/`). RPC commands
+(`delegate`, `consult`, `compact`, `status`) always keep
+`--agent-dir <employeeDir>`.
+
 - `-na` / `--no-approve` prevents workspace `.pi` extensions, settings, and
   skills from being trusted or loaded.
 - The employee's own `extensions/`, `skills/`, `settings.json`, and `AGENTS.md`
-  load from its `agentDir`.
+  load from its `agentDir` (directly for RPC, through links for chat).
 - The workspace root `AGENTS.md` **is still loaded** as project context. This is
   intentional in v1. `.pi/AGENTS.md` is not a project context file; the root
   `AGENTS.md` is.
@@ -537,6 +561,91 @@ workspace root.
   warning.
 - The employee's generated `extensions/rteam-agent.ts` is a thin wrapper carrying
   static identity constants. The model cannot supply its own caller identity.
+
+### Chat presentation inheritance
+
+`rteam chat` lets each operator keep their own pi display setup without touching
+the employee profile. RPC keeps using the employee profile, so delegated work
+stays reproducible.
+
+**Source precedence** (`--global-agent-dir` flag > `RTEAM_GLOBAL_AGENT_DIR` >
+`~/.pi/agent`). rteam never uses `PI_CODING_AGENT_DIR` as the operator source:
+when rteam runs inside pi, that variable points at the employee profile. Passing
+another employee profile as the source is rejected.
+
+Inherited (display/interaction only):
+
+```text
+theme, tuiMode, fullscreenExitOutput, fullscreenScrollbar, fullscreenCopyOnSelect,
+fullscreenWheelScrollLines, quietStartup, collapseChangelog, editorPaddingX,
+outputPad, autocompleteMaxVisible, showHardwareCursor, externalEditor,
+doubleEscapeAction, treeFilterMode, steeringMode, followUpMode, hideThinkingBlock,
+enableSkillCommands, sessionShareDestination, terminal, images, markdown,
+warnings, notices
+```
+
+plus `<global-agent-dir>/keybindings.json`, `<global-agent-dir>/themes/*.json`,
+and `settings.themes` (paths resolved against the global directory).
+
+Not inherited (stays the employee's): model/provider/thinking, tools/codemode,
+compaction/branchSummary/retry/transport/http\*, shell/npm/selfUpdate, `sessionDir`,
+`defaultProjectTrust`, packages/extensions/skills/prompts, telemetry. Global
+extensions, packages, skills, prompts, MCP servers, and `AGENTS.md` are **not**
+loaded into an employee.
+
+Merge order (low to high): pi defaults, operator display values, employee
+`settings.json`. An employee value for a display key wins over the operator's.
+
+Overlay contents:
+
+- every employee top-level entry is linked in (symlink; Windows directories use
+  junctions; files fall back to hardlink, then copy with a plaintext warning);
+  directories are never copied, so `sessions/` stays the employee's;
+- `settings.json` and `keybindings.json` are generated (operator display values +
+  employee settings/keybindings);
+- `themes/` is a **real directory** with one link/generated file per theme. An
+  employee theme with the same file name overrides the operator's. Never symlink
+  the whole directory: generated themes would land in the employee profile.
+
+`chat` uses the overlay only when there is something to inherit. Otherwise, and
+with `--no-user-settings`, it runs directly on the employee profile (pre-Phase-3
+behavior). If the overlay cannot be built, chat falls back to the employee
+profile and passes best-effort `--tui-mode`, `--use-theme`, and `--theme <global>/themes`,
+with a `rteam: warning:` on stderr.
+
+**Resume.** pi prints a command like:
+
+```text
+pi --agent-dir .rteam/runtime/chat/alice/v1-<hash8> \
+   --session-dir .rteam/runtime/chat/alice/v1-<hash8>/sessions \
+   --session <id>
+```
+
+Keep the overlay while you may want that command: deleting it makes resume fail
+with `No session found matching ...`. Normal chat exit, generation restarts, and
+ordinary `rteam fire` keep it; `rteam fire --purge` removes it. The printed
+command contains only `--agent-dir`, `--session-dir`, and `--session` — not the
+rteam `--tools` allowlist or `RTEAM_*` variables — so it restores the session,
+not rteam's session policy.
+
+**Changes made inside chat are not persisted.** Display keys and behavior keys
+(`model`, `thinking`) are written to the overlay, and model/thinking also go to
+the session. The next `rteam chat` regenerates the overlay from the operator and
+employee settings. Nothing is written back to the global profile or the employee
+profile. `--no-user-settings` is the exception: TUI settings then write the
+employee `settings.json`, as before Phase 3.
+
+`PI_CODING_AGENT_DIR` is exported to the TUI, so subprocesses and a nested `pi`
+launched from chat see the overlay too. To get the employee profile instead, run
+`rteam delegate`/`consult` (they reset it) or `--no-user-settings`.
+
+Known difference: when an employee has skills, the system prompt's skill
+`<location>` points at the overlay path rather than the employee path. This only
+changes the chat prompt prefix (and prompt-cache identity) versus RPC; skill
+contents are the same files. It does not change behavior.
+
+Windows: directory junctions and file hardlink/copy fallbacks are implemented but
+were not verified on a real Windows machine in this phase.
 
 ---
 
@@ -807,6 +916,30 @@ contain the design rationale.
   `AGENTS.md`. Project-level instructions can therefore affect employees.
 - **TTY requirement for chat.** `rteam chat` needs interactive stdin/stdout;
   `RTEAM_ALLOW_NON_TTY=1` is only for tests.
+- **Chat overlays must stay for resume.** `.rteam/runtime/chat/<employee>/v1-<hash8>/`
+  is stable so pi's printed resume command keeps working. Deleting it (or
+  `rteam fire --purge`) makes old resume commands fail. Normal chat exit,
+  restart, and ordinary `fire` keep it.
+- **Chat settings changes do not persist.** Display keys and model/thinking
+  changes made in a chat TUI live in the overlay (and the session) and are
+  regenerated from the operator/employee settings on the next chat. Only
+  `--no-user-settings` writes the employee `settings.json`.
+- **The resume hint is not an rteam launch.** pi prints only `--agent-dir`,
+  `--session-dir`, and `--session`; it omits rteam's `--tools` allowlist and
+  `RTEAM_*` variables. Resuming restores the session, not the rteam tool policy.
+- **Theme changes apply on the next chat.** The overlay's `themes/` is generated;
+  editing the global theme files does not hot-reload a running chat.
+- **One overlay per operator, shared employee data.** Different operators get
+  different overlay directories (hash of the source profile), but `auth.json`,
+  `models.json`, and `sessions/` still point at the same employee profile.
+- **Chat-only prompt difference with skills.** With skills present, the skill
+  `<location>` in the system prompt is the overlay path, so chat and RPC may have
+  different prompt prefixes/cache identity. Contents are identical; behavior is
+  not affected. Use explicit `--skill` paths (not implemented in this phase) if
+  exact prompt identity matters.
+- **Windows chat overlay fallbacks are unverified on real hardware.** Directory
+  junctions and file hardlink/copy fallbacks are implemented but were exercised
+  on Linux only.
 - **No multi-company support.** The company is discovered from the workspace; a
   second company requires a separate workspace.
 - **No credential proxy or OS isolation.** These are deferred beyond Phase 1.

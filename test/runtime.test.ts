@@ -391,6 +391,7 @@ test("chat restarts the TUI after a handoff and advances one generation", async 
         FAKE_PI_TUI_CONTINUE: "CONTINUE-AFTER-COMPACT",
       }),
       maxRestarts: 2,
+      globalAgentDir: workspace.globalAgentDir,
     });
     assert.equal(result.exitCode, 0);
     assert.equal(result.restarts, 1);

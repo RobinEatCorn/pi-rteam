@@ -103,7 +103,16 @@ function writeHandoff() {
   fs.renameSync(tmp, target);
 }
 
-log({ event: "start", mode, session, args, handoff: handoffPath() });
+log({
+  event: "start",
+  mode,
+  session,
+  args,
+  agentDir,
+  envAgentDir: process.env.PI_CODING_AGENT_DIR,
+  rteamHandoff: process.env.RTEAM_HANDOFF_PATH,
+  handoff: handoffPath(),
+});
 process.on("exit", () => log({ event: "process-exit", mode, session }));
 
 if (mode !== "rpc") {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -153,16 +153,27 @@ test("CLI full loop with a fake pi: delegate, consult, compact, status, chat", (
     assert.equal((JSON.parse(result.stdout) as unknown[]).length, 2);
 
     const marker = join(root, "chat-marker");
-    result = run(root, ["chat", "alice", "--max-restarts", "1", "--json"], {
-      ...env,
-      RTEAM_ALLOW_NON_TTY: "1",
-      FAKE_PI_TUI_HANDOFF: "1",
-      FAKE_PI_TUI_MARKER: marker,
-    });
+    result = run(
+      root,
+      ["chat", "alice", "--max-restarts", "1", "--json", "--global-agent-dir", globalAgentDir],
+      {
+        ...env,
+        RTEAM_ALLOW_NON_TTY: "1",
+        FAKE_PI_TUI_HANDOFF: "1",
+        FAKE_PI_TUI_MARKER: marker,
+      },
+    );
     assert.equal(result.status, 0, result.stderr);
-    const chat = JSON.parse(result.stdout) as { restarts: number; generation: number };
+    const chat = JSON.parse(result.stdout) as {
+      restarts: number;
+      generation: number;
+      presentation: { mode: string; agentDir: string; resourceMode: string };
+    };
     assert.equal(chat.restarts, 1);
     assert.equal(chat.generation, 3);
+    assert.equal(chat.presentation.mode, "off");
+    assert.equal(chat.presentation.resourceMode, "symlink");
+    assert.equal(chat.presentation.agentDir, join(root, ".rteam", "employees", "alice"));
 
     result = run(root, ["history", "alice", "--json"], env);
     assert.equal(result.status, 0, result.stderr);
@@ -181,6 +192,65 @@ test("CLI entrypoint works when invoked through a symlink", () => {
     assert.equal(result.error, undefined, String(result.error));
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Usage: rteam/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("chat exposes presentation flags and reports the overlay in --json", () => {
+  const root = mkdtempSync(join(tmpdir(), "rteam-cli-presentation-"));
+  const fakePi = resolve("test/fixtures/fake-pi.mjs");
+  const log = join(root, "presentation.log");
+  const env = { RTEAM_PI_BIN: fakePi, FAKE_PI_LOG: log, RTEAM_ALLOW_NON_TTY: "1" };
+  try {
+    const globalAgentDir = join(root, "global-agent");
+    mkdirSync(globalAgentDir, { recursive: true });
+    writeFileSync(join(globalAgentDir, "auth.json"), "{}\n", "utf8");
+    writeFileSync(join(globalAgentDir, "models.json"), "{}\n", "utf8");
+    writeFileSync(
+      join(globalAgentDir, "settings.json"),
+      `${JSON.stringify({ tuiMode: "regular", theme: "probe", hideThinkingBlock: true })}\n`,
+      "utf8",
+    );
+
+    let result = run(root, ["init"]);
+    assert.equal(result.status, 0, result.stderr);
+    result = run(root, ["recruit", "alice", "--global-agent-dir", globalAgentDir]);
+    assert.equal(result.status, 0, result.stderr);
+
+    result = run(root, ["chat", "--help"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /--global-agent-dir <dir>/);
+    assert.match(result.stdout, /--no-user-settings/);
+
+    result = run(root, ["chat", "alice", "--json", "--global-agent-dir", globalAgentDir], env);
+    assert.equal(result.status, 0, result.stderr);
+    const chat = JSON.parse(result.stdout) as {
+      presentation: { mode: string; agentDir: string; resourceMode: string };
+    };
+    assert.equal(chat.presentation.mode, "overlay");
+    assert.equal(chat.presentation.resourceMode, "symlink");
+    assert.match(chat.presentation.agentDir, /\.rteam\/runtime\/chat\/alice\/v1-[0-9a-f]{8}$/);
+
+    result = run(
+      root,
+      ["chat", "alice", "--json", "--no-user-settings", "--global-agent-dir", globalAgentDir],
+      env,
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const plain = JSON.parse(result.stdout) as { presentation: { mode: string; agentDir: string } };
+    assert.equal(plain.presentation.mode, "off");
+    assert.equal(plain.presentation.agentDir, join(root, ".rteam", "employees", "alice"));
+
+    const starts = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "start" && entry.mode !== "rpc");
+    assert.equal(starts.length, 2);
+    assert.equal(starts[0]?.agentDir, chat.presentation.agentDir);
+    assert.equal(starts[1]?.agentDir, plain.presentation.agentDir);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

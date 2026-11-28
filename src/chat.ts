@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { resolve } from "node:path";
-import type { LoadedEmployee } from "./types.js";
+import { join, resolve } from "node:path";
+import type { Diagnostic, LoadedEmployee } from "./types.js";
 import { RteamError, asErrorMessage } from "./errors.js";
 import { loadEmployee } from "./employee.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension } from "./scaffold.js";
@@ -13,12 +14,32 @@ import {
 } from "./generation-builder.js";
 import { handoffPath, readHandoff, removeHandoff } from "./handoff.js";
 import { computeToolAllowlist } from "./tools.js";
+import {
+  PRESENTATION_RESOURCE_MODE,
+  buildPresentationOverlay,
+  loadGlobalPresentation,
+  resolvePresentationSource,
+  type GlobalPresentation,
+  type PresentationEmployee,
+  type PresentationResourceMode,
+} from "./chat-presentation.js";
 
 export interface ChatOptions {
   piCommand?: readonly string[];
   env?: NodeJS.ProcessEnv;
   maxRestarts?: number;
   onWait?: (elapsedMs: number) => void;
+  /** Operator profile used for presentation inheritance (`--global-agent-dir`). */
+  globalAgentDir?: string;
+  /** When false, chat keeps the employee profile exactly as before (`--no-user-settings`). */
+  inheritUserSettings?: boolean;
+}
+
+/** How chat presents the TUI, reported in `--json`. */
+export interface ChatPresentationSummary {
+  mode: "overlay" | "fallback" | "off";
+  agentDir: string;
+  resourceMode: PresentationResourceMode;
 }
 
 export interface ChatResult {
@@ -29,6 +50,7 @@ export interface ChatResult {
   restarts: number;
   generation: number;
   sessionFile: string;
+  presentation: ChatPresentationSummary;
 }
 
 interface TuiExit {
@@ -56,10 +78,103 @@ function signalNumber(signal: NodeJS.Signals | null): number {
   return (osConstants.signals as Record<string, number | undefined>)[signal] ?? 0;
 }
 
+interface ResolvedPresentation {
+  summary: ChatPresentationSummary;
+  /** Best-effort flags for the fallback path (employee agentDir). */
+  extraFlags: string[];
+}
+
+function printPresentationWarnings(warnings: Diagnostic[]): void {
+  for (const warning of warnings) {
+    if (warning.severity === "info") continue;
+    process.stderr.write(`rteam: warning: ${warning.message}\n`);
+  }
+}
+
+/**
+ * Flags that keep some display behavior when the overlay cannot be built.
+ * Only values that pi accepts are forwarded; paths are absolute.
+ */
+function fallbackFlags(global: GlobalPresentation): string[] {
+  const flags: string[] = [];
+  const tuiMode = global.settings.tuiMode;
+  if (tuiMode === "regular" || tuiMode === "fullscreen") {
+    flags.push("--tui-mode", tuiMode);
+  }
+  const theme = global.settings.theme;
+  // `name/name` means an automatic light/dark pair; it is not a plain theme name.
+  if (typeof theme === "string" && theme.length > 0 && !theme.includes("/")) {
+    flags.push("--use-theme", theme);
+  }
+  const themesDir = join(global.sourceAgentDir, "themes");
+  if (existsSync(themesDir)) flags.push("--theme", themesDir);
+  return flags;
+}
+
+function offPresentation(employee: PresentationEmployee): ResolvedPresentation {
+  return {
+    summary: {
+      mode: "off",
+      agentDir: employee.employeeDir,
+      resourceMode: PRESENTATION_RESOURCE_MODE,
+    },
+    extraFlags: [],
+  };
+}
+
+/**
+ * Decide how this chat presents the TUI. Built once per `chatEmployee` call and
+ * reused across compaction restarts (the overlay path is generation-independent).
+ */
+function resolveChatPresentation(
+  employee: LoadedEmployee,
+  options: ChatOptions,
+): ResolvedPresentation {
+  if (options.inheritUserSettings === false) return offPresentation(employee);
+
+  const source = resolvePresentationSource(employee, {
+    ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+    env: { ...process.env, ...options.env },
+  });
+  if (source.mode === "off") {
+    printPresentationWarnings(source.warnings);
+    return offPresentation(employee);
+  }
+
+  // Loaded separately from buildPresentationOverlay so the fallback knows the
+  // operator's display values even when linking fails.
+  const global = loadGlobalPresentation(source.agentDir);
+  const overlay = buildPresentationOverlay(employee, source);
+  printPresentationWarnings(overlay.warnings);
+
+  if (overlay.mode === "overlay") {
+    return {
+      summary: {
+        mode: "overlay",
+        agentDir: overlay.agentDir,
+        resourceMode: overlay.resourceMode,
+      },
+      extraFlags: [],
+    };
+  }
+  if (overlay.failed === true) {
+    return {
+      summary: {
+        mode: "fallback",
+        agentDir: employee.employeeDir,
+        resourceMode: overlay.resourceMode,
+      },
+      extraFlags: fallbackFlags(global),
+    };
+  }
+  return offPresentation(employee);
+}
+
 function runTui(
   employee: LoadedEmployee,
   tools: string[],
   options: ChatOptions,
+  presentation: ResolvedPresentation,
   initialPrompt?: string,
 ): Promise<TuiExit> {
   const piCommand = options.piCommand ??
@@ -69,21 +184,23 @@ function runTui(
     return Promise.reject(new RteamError("RPC_SPAWN_FAILED", "pi command is empty"));
   }
   const session = employee.currentGenerationPath;
+  const agentDir = presentation.summary.agentDir;
   const args = [
     ...prefixArgs,
     "-na",
     "--agent-dir",
-    employee.employeeDir,
+    agentDir,
     "--session",
     session,
     "--tools",
     tools.join(","),
+    ...presentation.extraFlags,
     ...(initialPrompt === undefined ? [] : ["--", initialPrompt]),
   ];
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     ...options.env,
-    PI_CODING_AGENT_DIR: employee.employeeDir,
+    PI_CODING_AGENT_DIR: agentDir,
     RTEAM_EMPLOYEE: employee.metadata.name,
     RTEAM_COMPANY_DIR: employee.companyDir,
     RTEAM_WORKSPACE: employee.workspaceRoot,
@@ -171,19 +288,29 @@ export async function chatEmployee(
   let restarts = 0;
   let initialPrompt: string | undefined;
   try {
+    // Re-load under the lock, make sure `extensions/` exists, then build the
+    // presentation once for this chat (restarts reuse the same overlay).
+    const first = loadEmployee(workspaceRoot, targetName);
+    if (!first.metadata.active) {
+      throw new RteamError("EMPLOYEE_INACTIVE", `Employee "${targetName}" is inactive`);
+    }
+    const extension = ensureRteamAgentExtension(agentExtensionIdentity(workspaceRoot, targetName));
+    if (extension.skippedCustom) {
+      process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
+    }
+    const presentation = resolveChatPresentation(first, options);
+
     for (;;) {
       const employee = loadEmployee(workspaceRoot, targetName);
       if (!employee.metadata.active) {
         throw new RteamError("EMPLOYEE_INACTIVE", `Employee "${targetName}" is inactive`);
       }
-      const extension = ensureRteamAgentExtension(agentExtensionIdentity(workspaceRoot, targetName));
-      if (extension.skippedCustom) {
-        process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
-      }
+      // Keep the generated extension current across restarts; the warning above is printed once.
+      ensureRteamAgentExtension(agentExtensionIdentity(workspaceRoot, targetName));
       const tools = allowlistFor(employee);
       removeHandoff(employee.employeeDir);
       removeCompactRequest(employee.employeeDir);
-      const exit = await runTui(employee, tools, options, initialPrompt);
+      const exit = await runTui(employee, tools, options, presentation, initialPrompt);
       initialPrompt = undefined;
       const handoff = readHandoff(employee.employeeDir);
 
@@ -200,6 +327,7 @@ export async function chatEmployee(
           restarts,
           generation: employee.metadata.generation.current,
           sessionFile: employee.currentGenerationPath,
+          presentation: presentation.summary,
         };
       }
 

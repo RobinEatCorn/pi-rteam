@@ -14,6 +14,7 @@ import {
   writeJsonAtomicSync,
 } from "./fs-utils.js";
 import { loadEmployee, employeePaths, validateEmployeeMetadata } from "./employee.js";
+import { removePresentationOverlay } from "./chat-presentation.js";
 import { mergePermissions } from "./permissions.js";
 import { computeToolAllowlist, mergeToolConfig } from "./tools.js";
 import { agentExtensionIdentity, ensureRteamAgentExtension, installSkillFromDir, removeSkillFromEmployee } from "./scaffold.js";
@@ -254,6 +255,13 @@ export function fireEmployee(
       throw new RteamError("INVALID_INPUT", `Could not purge employee "${name}": ${asErrorMessage(error)}`, {
         cause: error,
       });
+    }
+    // Best effort: drop the stable chat overlay too. The employee is gone either way,
+    // and a leftover overlay only keeps a stale resume hint working.
+    try {
+      removePresentationOverlay(employee);
+    } catch {
+      // Overlay cleanup must never make purge fail.
     }
     return {
       name,

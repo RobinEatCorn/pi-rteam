@@ -403,3 +403,83 @@ Result: 8 ok, 0 warning(s), 0 error(s), 0 skipped
 - Native Windows installation smoke is not run; CI covers Ubuntu Node 20/24.
 - `rteam doctor` checks that credentials are readable but does not make a model
   request.
+
+---
+
+## 8. Phase 3 chat presentation acceptance
+
+> Date: 2026-11-28.
+> Environment: Linux/WSL2, Node.js 24.16.0, pi 1.7.0 (``@earendil-works/pi-coding-agent``
+> installed 1.7.0, same source as `../pi`).
+> Design: `plan/rteam-phase-3-chat-presentation.md` (D1=A display-only inheritance,
+> D2=A stable shadow `agentDir` on the rteam side, D3=A chat only, global is the
+> source of truth). Evidence: TG1 probe report, TG2A/TG2B reports.
+
+### 8.1 Automated checks (run in this workspace)
+
+```bash
+npm run typecheck
+npm run compile
+npx tsx --test test/*.test.ts
+npm run check-dist
+npm run release:check
+npm run acceptance
+```
+
+| Command | Result | What it covers |
+|---|---|---|
+| `npm run typecheck` | ✅ | `tsc --noEmit` for `src/**` |
+| `npm run compile` | ✅ | `dist/**` regenerated from `src/**` (tracked artifact) |
+| `npx tsx --test test/*.test.ts` | ✅ 121/121 | full unit/integration suite, including 21 `chat-presentation` tests and 9 chat-overlay integration tests |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run release:check` | ✅ | typecheck, check-dist, `npm test` (121), compile, `npm pack --dry-run` |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end: init/recruit, delegate, consult, status, manual compact, automatic compaction, RPC `compact_self`, chat handoff restart, permissions/tools |
+
+Covered by the automated suite (relevant to Phase 3):
+
+- presentation-key whitelist contains no behavior key; employee overrides;
+  nested merge/array replacement; `themes` path absolutization and `+`/`-`/`!`
+  prefixes; keybindings merge and invalid JSON;
+- source precedence (`--global-agent-dir` > `RTEAM_GLOBAL_AGENT_DIR` > `~/.pi/agent`),
+  `PI_CODING_AGENT_DIR` ignored, employee profiles rejected;
+- overlay build/rebuild: dynamic top-level linking (`mcp.json`, `SYSTEM.md`,
+  `APPEND_SYSTEM.md`, `CLAUDE.md`, custom files/dirs), stale cleanup, real
+  `themes/` directory, employee theme override, 0700/0600 modes, failed-link
+  fallback to hardlink/copy, `removePresentationOverlay`;
+- chat integration: `--agent-dir`/`PI_CODING_AGENT_DIR` point at the overlay,
+  `--session` stays the employee generation file, no `--session-dir` is passed,
+  `RTEAM_HANDOFF_PATH` unchanged, employee/global settings hashes unchanged,
+  overlay survives exit, restart reuses the same overlay, `--no-user-settings`
+  and empty operator profile keep the employee directory, failed build falls
+  back with display flags, RPC `delegate` still uses the employee directory,
+  `fire --purge` removes the overlay while ordinary `fire` keeps it;
+- CLI: `chat --help` lists the new flags, `chat --json` reports `presentation`,
+  `--no-user-settings` is forwarded.
+
+### 8.2 Manual acceptance matrix (requires a real terminal)
+
+The agent did not start an interactive TUI (no PTY automation in this task).
+Every item below is **pending operator verification**; none is claimed as passed.
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | Two different global configs render differently (regular vs fullscreen, different theme, different keybinding) | ⏳ pending | With two profiles, run `rteam chat alice`; compare TUI mode, colors, and the key bound to exit |
+| 2 | Employee `settings.json` display value overrides the operator's | ⏳ pending | Set `tuiMode`/`theme` in the employee settings; chat should use it |
+| 3 | `--no-user-settings` restores pre-Phase-3 behavior | ⏳ pending | `rteam chat alice --no-user-settings`; TUI settings writes go to the employee `settings.json` |
+| 4 | Resume hint reopens the same session | ⏳ pending | Exit chat, copy the printed `pi --agent-dir ... --session ...` command, run it, confirm the same session and history |
+| 5 | In-chat display/behavior changes write only the overlay | ⏳ pending | Change theme/tuiMode/model/thinking in chat, exit, inspect `.rteam/runtime/chat/alice/v1-*/settings.json` and the session; global and employee settings unchanged; next chat resets |
+| 6 | `delegate` / `consult` unaffected by presentation | ⏳ pending | Compare RPC behavior with and without operator display settings; RPC always uses the employee `agentDir` |
+| 7 | Global extensions/skills/prompts/AGENTS do not leak into the overlay | ⏳ pending | Add a marker global extension/skill/`AGENTS.md`, start chat, confirm it is not loaded |
+| 8 | Windows overlay fallbacks (junction, hardlink, copy) | ⏳ not covered | Needs a real Windows machine; Linux-only tests cover the fallback logic |
+
+### 8.3 Residual limitations
+
+- Real TUI rendering and the in-TUI settings paths are not exercised by the
+  automated suite; they depend on the operator-run items above.
+- Windows junction/hardlink/copy behavior is implemented but unverified on real
+  Windows hardware.
+- With skills present, chat's system-prompt skill `<location>` uses the overlay
+  path, so chat and RPC can have different prompt prefixes (cache identity).
+  Contents are identical; behavior is unaffected.
+- Stable overlays must be kept for old resume commands; `rteam fire --purge`
+  deletes them by design.

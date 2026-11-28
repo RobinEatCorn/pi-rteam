@@ -684,13 +684,19 @@ async function runCompact(args: string[]): Promise<number> {
 const CHAT_USAGE = `Usage: rteam chat <name> [options]
 
 Options:
-  --max-restarts <n>       Maximum automatic generation restarts (default: 8)
-  --json                   Print a summary after the TUI exits`;
+  --max-restarts <n>         Maximum automatic generation restarts (default: 8)
+  --global-agent-dir <dir>   Operator presentation/credential source (default: ~/.pi/agent)
+  --no-user-settings         Disable operator presentation inheritance for this chat
+  --json                     Print a summary after the TUI exits`;
 
 async function runChat(args: string[]): Promise<number> {
   const parsed = parseCommand(
     args,
-    { "max-restarts": { type: "string" } },
+    {
+      "max-restarts": { type: "string" },
+      "global-agent-dir": { type: "string" },
+      "no-user-settings": { type: "boolean" },
+    },
     CHAT_USAGE,
   );
   if (parsed.values.help) {
@@ -709,9 +715,13 @@ async function runChat(args: string[]): Promise<number> {
     }
   }
   const maxRestarts = parseRestartLimit(getString(parsed.values, "max-restarts"), 8);
+  const globalAgentDir = getString(parsed.values, "global-agent-dir");
+  const noUserSettings = parsed.values["no-user-settings"] === true;
   const result = await chatEmployee(companyRootFromCwd(), name, {
     maxRestarts,
     onWait: lockWaitNotice(name),
+    ...(globalAgentDir === undefined ? {} : { globalAgentDir: resolve(globalAgentDir) }),
+    ...(noUserSettings ? { inheritUserSettings: false } : {}),
   });
   if (parsed.values.json) {
     printJson(result);
