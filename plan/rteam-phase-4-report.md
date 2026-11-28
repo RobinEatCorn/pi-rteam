@@ -1,7 +1,7 @@
 # Phase 4 最终报告：员工 model/thinking 配置与已有 session 生效
 
 > 状态：**TG1 / TG2A / TG2B / TG2C / TG3 文档与自动化验收全部完成。**
-> 自动化：`typecheck`、145/145 测试、`compile`、`check-dist`、`release:check`、`acceptance` 全绿。
+> 自动化：`typecheck`、146/146 测试、`compile`、`check-dist`、`release:check`、`acceptance` 全绿。
 > 未完成：真实 TUI / 真实模型的手工验收（9 项，全部 ⏳ pending，agent 未启动 TUI）。
 > 未提交（`git status` 中 `README.md`、`docs/acceptance.md` 为本阶段改动；`dist/**` 与 `src/**` 无未提交差异）。
 
@@ -83,7 +83,7 @@ rteam status
 | **TG1** | 真实 pi 1.7.0 行为矩阵（flags vs 扩展）、回退矩阵、go/no-go | [TG1](rteam-phase-4-task-group-1-report.md) |
 | **TG2A** | `src/thinking.ts`（常量/校验/`readConfiguredBehavior`）；`recruit/update --thinking`、`--clear-thinking`、`--setting defaultThinkingLevel` 校验；agent tool `thinking`/`clearThinking`；`show` configured | [TG2A](rteam-phase-4-task-group-2a-report.md) |
 | **TG2B** | 扩展 `session_start` 应用器（同值跳过、失败 warning）；`RTEAM_APPLY_BEHAVIOR` gate（chat/task=1、status=0）；`skippedCustom` 告警；RPC `notify` → `uiWarnings` | [TG2B](rteam-phase-4-task-group-2b-report.md) |
-| **TG2C** | `EmployeeStatus.thinking` / `configuredModel` / `configuredThinking`；`status` 表格 `THINKING` 列 | [TG2C](rteam-phase-4-task-group-2c-report.md) |
+| **TG2C** | `EmployeeStatus.thinking` / `configuredModel` / `configuredThinking`；`status` 表格 `THINKING` + `CONFIG` 列 | [TG2C](rteam-phase-4-task-group-2c-report.md) |
 | **TG3** | README「Model and thinking configuration」+ 选项/局限；`docs/acceptance.md` §9（自动化 + 9 项 ⏳ 手工矩阵）；本报告 | 本文件 |
 
 代码交付（Phase 4 累计）：
@@ -109,7 +109,7 @@ $ npm run typecheck
 （无诊断输出）                                    → exit 0
 
 $ npx tsx --test test/*.test.ts
-ℹ tests 145   ℹ pass 145   ℹ fail 0   ℹ duration_ms 47342
+ℹ tests 146   ℹ pass 146   ℹ fail 0   ℹ duration_ms 47815
                                                   → exit 0
 
 $ npm run compile
@@ -120,18 +120,18 @@ $ npm run check-dist
 check-dist: dist/ matches a clean build of src/.  → exit 0
 
 $ npm run release:check
-(typecheck + check-dist + npm test(145) + compile + npm pack --dry-run)
-npm notice total files: 129 / package size: 290.0 kB
+(typecheck + check-dist + npm test(146) + compile + npm pack --dry-run)
+npm notice total files: 130 / package size: 299.7 kB
 rteam-0.1.0.tgz                                    → exit 0
 
 $ npm run acceptance
-ℹ tests 145 pass 145 → compile → init/recruit →
+ℹ tests 146 pass 146 → compile → init/recruit →
   delegate, consult, status → manual compact → automatic compaction →
   RPC compact_self → chat handoff restart → permissions and strict tools
 acceptance: PASS                                   → exit 0
 ```
 
-测试从 Phase 3 的 121 增至 **145**（+24：thinking 校验/配置、扩展应用 6 项、env gate 2 项、status/configured 2 项、CLI thinking/status、RPC notify 等）。
+测试从 Phase 3 的 121 增至 **146**（+25：thinking 校验/配置、扩展应用 6 项、env gate 2 项、status/configured 2 项、CLI thinking/status、`CONFIG` 列、RPC notify 等）。
 
 其他验证证据：
 
@@ -145,7 +145,7 @@ acceptance: PASS                                   → exit 0
 | # | 偏差 | 说明 / 理由 |
 | --- | --- | --- |
 | 1 | **扩展在启动时写 session** | TG1 结论 + 用户已批准。这是让已有 session 生效并让 resume/status 一致的唯一途径；同值跳过保证幂等。已在 README/acceptance 中明说“设计行为，不是 bug” |
-| 2 | **`status` 表格新增 `THINKING` 列**（`MODEL` 之后） | 计划要求展示 thinking；列顺序变化会破坏解析人类表格的脚本 → 已进 README Known limitations；`--json` 仅新增字段 |
+| 2 | **`status` 表格新增 `THINKING` + `CONFIG` 列**（`MODEL` 之后） | 计划要求展示 thinking；`CONFIG` 显示 configured 与 actual 的差异（不是 pending 断言，pi clamp/chat 内改动也会造成差异）；列顺序变化会破坏解析人类表格的脚本 → 已进 README Known limitations；`--json` 仅新增字段 |
 | 3 | **`skippedCustom` 采用 warning，而非 fail-closed** | 计划写“至少 warning，能安全 fail-closed 更好”。fail-closed 会让所有自定义扩展员工无法 chat/delegate，且 rteam 无法判断自定义扩展是否自行实现了应用 → 判定不安全。warning 文案含可操作提示（恢复生成扩展或清除配置） |
 | 4 | **RPC `notify` 汇入 `uiWarnings`** | TG1 未覆盖的可见性缺口：headless 调用方原本看不到扩展告警。零架构改动（复用既有 `rpc.uiWarnings → CLI` 链路）。副作用：其他扩展的 notify 也会出现在 `rteam: ui:` 输出 |
 | 5 | **`--clear-thinking` 删键 vs `--setting defaultThinkingLevel=null` 保留 null** | 两种“不生效”在文件形态上不同；已在 README 与 TG2A 报告说明 |
@@ -195,5 +195,5 @@ acceptance: PASS                                   → exit 0
 | 4 | 范围一致（chat/delegate/consult/compact），status 不启用应用 | ✅ env gate 测试 |
 | 5 | `status` 只读 | ✅ gate=0 + 无 flags（测试断言；真实 hash 回归见手工项 5） |
 | 6 | 不破坏 Phase 3 | ✅ 既有 Phase 3 测试全绿 |
-| 7 | 测试/文档 | ✅ 145 测试 + README/`docs/acceptance.md`；手工项明确 ⏳ |
+| 7 | 测试/文档 | ✅ 146 测试 + README/`docs/acceptance.md`；手工项明确 ⏳ |
 | 8 | 兼容性（仅 pi 1.7.0 已发布行为，不改 pi 源码） | ✅ |

@@ -340,8 +340,9 @@ generation file and its compaction count.
 
 `update` never changes the generation pointer and never deletes sessions. It
 prints a cache-invalidation note when a change can invalidate the system prompt,
-tool prefix, or skill prompt. Model/thinking changes also print a note that
-running processes keep the previous value until their next start; see
+tool prefix, or skill prompt. When `model`/`thinking` changed it also prints, on
+stdout, `Model/thinking configuration changed; applies on the next chat/RPC
+start (status keeps showing the session's actual value until then).`; see
 [Model and thinking configuration](#model-and-thinking-configuration).
 
 `fire` marks the employee inactive and preserves all sessions. Permanent deletion
@@ -445,7 +446,8 @@ employee profile, with no overlay.
 `status` is read-only: it does not take the employee write lock and it never
 applies the employee model/thinking configuration. It combines the lock owner
 with short-lived RPC `get_state` / `get_session_stats` calls and reports busy
-state, current generation, the **actual** session model and thinking level,
+state, current generation, the **actual** session model and thinking level, a
+`CONFIG` marker when the configured values differ from those actual values,
 context usage, tokens, cost, and recent errors. `--json` additionally reports the
 configured values (`configuredModel`, `configuredThinking`). A failure for one
 employee does not prevent other statuses from being reported. See
@@ -610,6 +612,22 @@ display-inheritance overlay. Model/thinking behaviour is always the employee's.
 After `rteam update --model X`, `show` reports `X` immediately while `status`
 keeps reporting the previous session value until the next chat/RPC start applies
 it. That lag is intentional: `status` must not mutate the session.
+
+To make that visible at a glance, the `status` table has a **`CONFIG`** column
+between `THINKING` and `CONTEXT`:
+
+```text
+NAME   ACTIVE BUSY GEN MODEL           THINKING CONFIG                        CONTEXT ACTIVITY
+alice  yes    no   1   deepseek/...    high     model=deepseek/v4-pro, thinking=low  12%  ...
+bob    yes    no   1   deepseek/...    high     -                                     12%  ...
+```
+
+`CONFIG` lists the configured values that differ from the session's actual
+values, or `-` when they match. It is deliberately **not** a "pending" flag:
+a difference can also mean the model cannot represent the configured thinking
+level (pi clamps it, e.g. configured `high` → actual `max`), or that someone
+changed the model inside a chat. Treat it as "configured ≠ actual", not as
+"the change has not been applied".
 
 ### Clearing overrides
 
@@ -1049,9 +1067,11 @@ contain the design rationale.
   value until the next chat/RPC start applies it; use `show` (or
   `status --json`'s `configuredModel`/`configuredThinking`) for the configured
   values. `status` runs pi with `RTEAM_APPLY_BEHAVIOR=0` so it never writes.
-- **`status` gained a `THINKING` column.** The text table is now
-  `NAME ACTIVE BUSY GEN MODEL THINKING CONTEXT ACTIVITY`; scripts that parse the
-  human table need one more column. `--json` only gained fields.
+- **`status` gained `THINKING` and `CONFIG` columns.** The text table is now
+  `NAME ACTIVE BUSY GEN MODEL THINKING CONFIG CONTEXT ACTIVITY`; scripts that
+  parse the human table need two more columns. `--json` only gained fields
+  (`thinking`, `configuredModel`, `configuredThinking`) — there is no `CONFIG`
+  or `pending` field.
 - **`--clear-model`/`--clear-thinking` do not reset existing sessions.** They
   delete the employee override; sessions keep the values already recorded in
   them, and only a new session starts from pi's defaults.

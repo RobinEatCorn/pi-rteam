@@ -4,7 +4,7 @@
 > 触发问题：`rteam update --model` 只改员工 `settings.json`；已有聊天记录时，pi 会从 session 的 `model_change` 恢复旧模型，所以重启 chat 仍用旧模型。`thinking` 没有一等公民入口，只能绕过 `--setting defaultThinkingLevel=...`，也没有 `status`/`show` 展示。
 > 宏观决策：**Q1 = A（员工显式 model/thinking 是权威配置）；Q2 = A（覆盖 chat + delegate + consult + compact；status 只读）；Q3 = A（员工级 thinking 一等公民）**。
 > 依据：rteam 当前 `src/`；pi 1.7.0 安装版与 `../pi` 源码（`cli/args.ts`、`core/sdk.ts`、`core/session-manager.ts`、`core/agent-session.ts`、`core/model-resolver.ts`）。
-> 状态：**TG1/TG2A/TG2B/TG2C/TG3 自动化完成（145/145 测试，compile/check-dist/release:check/acceptance 通过）；真实 TUI/真实模型手工验收 pending（`docs/acceptance.md` §9.2）**。结论：flags 单独为 **NO-GO**；采用 `rteam-agent` 扩展作为唯一权威应用器，且不传 `--model`/`--thinking`；`status` 用 `RTEAM_APPLY_BEHAVIOR=0` gate。报告：`plan/rteam-phase-4-task-group-1-report.md`、`...-2a-report.md`、`...-2b-report.md`、`...-2c-report.md`、`plan/rteam-phase-4-report.md`。
+> 状态：**TG1/TG2A/TG2B/TG2C/TG3 自动化完成（146/146 测试，compile/check-dist/release:check/acceptance 通过）；真实 TUI/真实模型手工验收 pending（`docs/acceptance.md` §9.2）**。结论：flags 单独为 **NO-GO**；采用 `rteam-agent` 扩展作为唯一权威应用器，且不传 `--model`/`--thinking`；`status` 用 `RTEAM_APPLY_BEHAVIOR=0` gate，并加 `CONFIG` 列显示 configured 与 actual 的差异。报告：`plan/rteam-phase-4-task-group-1-report.md`、`...-2a-report.md`、`...-2b-report.md`、`...-2c-report.md`、`plan/rteam-phase-4-report.md`。
 
 ---
 
@@ -212,7 +212,7 @@
 - **难度评级**：⭐ [简单]
 - **具体行动项**：
   - [ ] `RpcState.thinkingLevel` 映射到 `EmployeeStatus.thinking`（仅展示）。
-  - [ ] `status` 人类表格增加 `THINKING` 列（保留 `MODEL` 现有“实际 session”语义）；`--json` 增加 `thinking`、`configuredModel`、`configuredThinking`。
+  - [ ] `status` 人类表格增加 `THINKING` 列（保留 `MODEL` 现有“实际 session”语义）和 `CONFIG` 列（configured 与 actual 不同时显示）；`--json` 增加 `thinking`、`configuredModel`、`configuredThinking`。
   - [ ] `show` 文本增加 `Configured model` / `Configured thinking`；`show --json` 明确包含。
   - [ ] 文档说明：`status` 是实际值，`show` 是配置值；更新后需下一次 chat/RPC 启动才反映到 actual。
   - [ ] 确保 `status` 不因为新增字段而启用行为应用。
@@ -280,8 +280,8 @@
 
 1. [x] **TG1 已完成**：真实 pi 1.7.0 探查，报告 `plan/rteam-phase-4-task-group-1-report.md`；结论 flags 单独 NO-GO，推荐扩展方案。
 2. [x] **批准点（已完成）**：用户已确认“扩展在启动时向 session 追加 1–2 条 `model_change`/`thinking_level_change`”的语义；进入 TG2。
-3. [x] **TG2A/TG2B/TG2C 已完成**：配置/CLI/agent tool、扩展应用 + status gate、status/show 展示；145/145 测试通过；报告 `plan/rteam-phase-4-task-group-2a-report.md`、`...-2b-report.md`、`...-2c-report.md`。
-4. [x] **TG3 自动化完成**：README/docs/最终报告；typecheck、145/145 测试、compile、check-dist、release:check、acceptance 通过；真实 TUI/真实模型手工验收 pending（`docs/acceptance.md` §9.2）。
+3. [x] **TG2A/TG2B/TG2C 已完成**：配置/CLI/agent tool、扩展应用 + status gate、status/show 展示（含 `CONFIG` 列）；146/146 测试通过；报告 `plan/rteam-phase-4-task-group-2a-report.md`、`...-2b-report.md`、`...-2c-report.md`。
+4. [x] **TG3 自动化完成**：README/docs/最终报告；typecheck、146/146 测试、compile、check-dist、release:check、acceptance 通过；真实 TUI/真实模型手工验收 pending（`docs/acceptance.md` §9.2）。
 5. 任何阶段发现宏观假设被推翻，立即停止并汇报。
 
 ---

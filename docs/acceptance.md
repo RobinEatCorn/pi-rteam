@@ -515,10 +515,10 @@ npm run acceptance
 | Command | Result | What it covers |
 |---|---|---|
 | `npm run typecheck` | ✅ | `tsc --noEmit` for `src/**` |
-| `npx tsx --test test/*.test.ts` | ✅ 145/145 | full unit/integration suite (134 pre-Phase-4 + 11 for thinking config, behaviour application, `RTEAM_APPLY_BEHAVIOR` gate, status/configured fields) |
+| `npx tsx --test test/*.test.ts` | ✅ 146/146 | full unit/integration suite (134 pre-Phase-4 + 12 for thinking config, behaviour application, `RTEAM_APPLY_BEHAVIOR` gate, status/configured fields and the `CONFIG` column) |
 | `npm run compile` | ✅ | `dist/**` regenerated from `src/**` (tracked artifact) |
 | `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
-| `npm run release:check` | ✅ | typecheck, check-dist, `npm test` (145), compile, `npm pack --dry-run` (129 files) |
+| `npm run release:check` | ✅ | typecheck, check-dist, `npm test` (146), compile, `npm pack --dry-run` (130 files) |
 | `npm run acceptance` | ✅ PASS | fake-pi end-to-end: init/recruit, delegate, consult, status, manual compact, automatic compaction, RPC `compact_self`, chat handoff restart, permissions/tools |
 
 Covered by the automated suite (Phase 4 specific):
@@ -534,8 +534,12 @@ Covered by the automated suite (Phase 4 specific):
   invalid values never reach `settings.json`;
 - `show` reports configured model/thinking (text + `--json.configured`);
 - `status` reports actual `thinking` and `configuredModel`/`configuredThinking`,
-  `--json` keeps the existing `model` semantics, and the text table has a
-  `THINKING` column between `MODEL` and `CONTEXT`;
+  `--json` keeps the existing `model` semantics, and the text table has
+  `THINKING` and `CONFIG` columns between `MODEL` and `CONTEXT`; `CONFIG`
+  renders `model=<configured>` / `thinking=<configured>` only for values
+  that differ from the actual session, and `-` otherwise;
+- `update` prints `Model/thinking configuration changed; applies on the next
+  chat/RPC start (...)` only when `model`/`thinking` actually changed;
 - agent tool schema/parameters: `thinking` (recruit/update), `clearThinking`
   (update only), conflict detection, `INVALID_INPUT` for invalid levels;
 - extension behaviour: `session_start` applies model+thinking, skips identical
@@ -569,7 +573,7 @@ outside the TG1/TG2B read-only `get_state` probes. Every item below is
 | # | Check | Status | How to verify |
 |---|---|---|---|
 | 1 | Existing-history employee uses the new model/thinking after `rteam update` | ⏳ pending | Pick an employee with chat history; `rteam update alice --model <X> --thinking <Y>`; `rteam chat alice`; confirm the TUI shows X/Y and the session gained one `model_change` (+ `thinking_level_change`) |
-| 2 | `status` shows actual, `show` shows configured, `status --json` has both | ⏳ pending | `rteam show alice` (Configured model/thinking), `rteam status alice` (MODEL/THINKING columns), `rteam status alice --json` (`thinking`, `configuredModel`, `configuredThinking`) |
+| 2 | `status` shows actual, `show` shows configured, `status --json` has both | ⏳ pending | `rteam show alice` (Configured model/thinking), `rteam status alice` (MODEL/THINKING/**CONFIG** columns; `CONFIG` lists the configured values that differ, `-` when they match), `rteam status alice --json` (`thinking`, `configuredModel`, `configuredThinking`) |
 | 3 | In-chat `/model` / `/thinking` do not survive a restart | ⏳ pending | Change model/thinking inside chat, exit, `rteam chat alice` again; the employee configuration must win |
 | 4 | `delegate` / `consult` / `compact` use the same configuration | ⏳ pending | After updating settings, run `rteam delegate alice --task ...`, `rteam consult alice --question ...`, `rteam compact alice`; confirm each session's latest `model_change`/`thinking_level_change` matches |
 | 5 | `status` is read-only (no behaviour flags, no session writes) | ⏳ pending | Hash `.rteam/employees/alice/sessions/gen-0001.jsonl`; run `rteam status alice` twice; hash again; compare `pi` args (no `--model`/`--thinking`) |
@@ -593,6 +597,9 @@ outside the TG1/TG2B read-only `get_state` probes. Every item below is
   behaviour, unrelated to rteam).
 - **`status` vs `show` lag is intentional.** `status` reports the session's
   actual values; after `rteam update` they only change on the next start.
+  The `CONFIG` column surfaces that difference but is not a "not applied"
+  assertion: it can also reflect a pi clamp (configured `high`, actual `max`)
+  or an in-chat `/model` change.
 - **rteam does not pass `--model`/`--thinking` to pi.** Mixing those pi flags with the extension
   breaks persistence (flags set the effective value first, so the extension skips
   the write); see the TG1 report.

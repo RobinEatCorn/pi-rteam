@@ -76,7 +76,13 @@ test("CLI --thinking / --clear-thinking write and clear defaultThinkingLevel", (
     result = run(root, ["update", "alice", "--thinking", "max"]);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Changed: .*thinking/);
+    assert.match(result.stdout, /applies on the next chat\/RPC start/);
     assert.match(result.stderr, /model\/thinking/);
+
+    // A non-behaviour update must not print the "next start" hint.
+    result = run(root, ["update", "alice", "--description", "no behaviour change"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /applies on the next chat\/RPC start/);
     assert.equal(readEmployeeSettings(root, "alice").defaultThinkingLevel, "max");
 
     result = run(root, ["update", "alice", "--clear-thinking"]);
@@ -173,11 +179,13 @@ test("status shows actual THINKING plus configured model/thinking and stays read
     result = run(root, ["status", "alice"], env);
     assert.equal(result.status, 0, result.stderr);
     const lines = result.stdout.trim().split("\n");
-    assert.equal(lines[0], "NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONTEXT\tACTIVITY");
+    assert.equal(lines[0], "NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONFIG\tCONTEXT\tACTIVITY");
     const row = (lines[1] ?? "").split("\t");
     assert.equal(row[0], "alice");
     assert.equal(row[4], "fake/fake-model");
     assert.equal(row[5], "off");
+    // CONFIG flags configured values that differ from the actual session values.
+    assert.equal(row[6], "model=p/m, thinking=high");
 
     // status must not enable behaviour application nor pass behaviour flags.
     const starts = readFileSync(log, "utf8")
@@ -193,6 +201,49 @@ test("status shows actual THINKING plus configured model/thinking and stays read
       assert.equal(args.includes("--model"), false);
       assert.equal(args.includes("--thinking"), false);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("status CONFIG is '-' when the configured values match the actual session", () => {
+  const root = mkdtempSync(join(tmpdir(), "rteam-cli-config-match-"));
+  try {
+    const FAKE_PI = resolve("test/fixtures/fake-pi.mjs");
+    const env = { RTEAM_PI_BIN: FAKE_PI, FAKE_PI_LOG: join(root, "status.log") };
+    const globalAgentDir = join(root, "global-agent");
+    mkdirSync(globalAgentDir, { recursive: true });
+    writeFileSync(join(globalAgentDir, "auth.json"), "{}\n", "utf8");
+    writeFileSync(join(globalAgentDir, "models.json"), "{}\n", "utf8");
+    assert.equal(run(root, ["init"]).status, 0);
+
+    // fake-pi reports provider "fake" / model "fake-model" and thinking "off".
+    // Both a matching configuration and a thinking-only mismatch are covered.
+    let result = run(root, ["recruit", "bob", "--model", "fake/fake-model", "--global-agent-dir", globalAgentDir]);
+    assert.equal(result.status, 0, result.stderr);
+    result = run(root, ["recruit", "carol", "--model", "fake/fake-model", "--thinking", "high", "--global-agent-dir", globalAgentDir]);
+    assert.equal(result.status, 0, result.stderr);
+
+    result = run(root, ["status", "--all"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const rows = result.stdout.trim().split("\n").slice(1).map((line) => line.split("\t"));
+    const bob = rows.find((row) => row[0] === "bob");
+    const carol = rows.find((row) => row[0] === "carol");
+    assert.ok(bob && carol);
+    assert.equal(bob[6], "-");
+    // Only the thinking level differs, so the marker mentions just thinking.
+    assert.equal(carol[6], "thinking=high");
+    assert.equal(carol[5], "off");
+
+    // --json keeps the same fields (no new "pending"/CONFIG field).
+    result = run(root, ["status", "carol", "--json"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const statuses = JSON.parse(result.stdout) as Array<Record<string, unknown>>;
+    const status = statuses[0]?.status as Record<string, unknown>;
+    assert.equal(status.thinking, "off");
+    assert.equal(status.configuredThinking, "high");
+    assert.equal("config" in status, false);
+    assert.equal("pending" in status, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

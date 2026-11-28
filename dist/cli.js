@@ -395,6 +395,9 @@ function runUpdate(args) {
     else {
         process.stdout.write(`Updated ${result.employee.metadata.name}\n`);
         process.stdout.write(`Changed: ${result.changed.length > 0 ? result.changed.join(", ") : "(metadata only)"}\n`);
+        if (result.changed.includes("model") || result.changed.includes("thinking")) {
+            process.stdout.write("Model/thinking configuration changed; applies on the next chat/RPC start (status keeps showing the session's actual value until then).\n");
+        }
         for (const message of result.cacheInvalidation)
             process.stderr.write(`rteam: cache: ${message}\n`);
         printDiagnostics(result.warnings);
@@ -660,6 +663,22 @@ async function runChat(args) {
     }
     return result.exitCode;
 }
+/**
+ * Short "configured differs from actual" marker for the status table.
+ * It is intentionally *not* called pending: a difference can also come from a
+ * model that cannot represent the configured thinking level (pi clamps it), or
+ * from an in-chat /model change, not only from "next start has not happened yet".
+ */
+function formatConfigDelta(status) {
+    const parts = [];
+    if (status.configuredModel !== undefined && status.configuredModel !== status.model) {
+        parts.push(`model=${status.configuredModel}`);
+    }
+    if (status.configuredThinking !== undefined && status.configuredThinking !== status.thinking) {
+        parts.push(`thinking=${status.configuredThinking}`);
+    }
+    return parts.length === 0 ? "-" : parts.join(", ");
+}
 const STATUS_USAGE = `Usage: rteam status [name] [options]
 
 Options:
@@ -699,15 +718,15 @@ async function runStatus(args) {
         process.stdout.write("(no employees)\n");
         return 0;
     }
-    process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONTEXT\tACTIVITY\n");
+    process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONFIG\tCONTEXT\tACTIVITY\n");
     for (const entry of results) {
         if (!entry.status) {
-            process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
+            process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
             continue;
         }
         const status = entry.status;
         const context = status.contextUsage?.percent === undefined ? "-" : `${status.contextUsage.percent}%`;
-        process.stdout.write(`${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${status.thinking ?? "-"}\t${context}\t${status.recentActivity ?? "-"}\n`);
+        process.stdout.write(`${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${status.thinking ?? "-"}\t${formatConfigDelta(status)}\t${context}\t${status.recentActivity ?? "-"}\n`);
         if (status.error)
             process.stderr.write(`rteam: ${status.target}: ${status.error}\n`);
         for (const warning of status.uiWarnings)
