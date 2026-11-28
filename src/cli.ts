@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -859,8 +859,20 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 }
 
+function isMainEntry(entry: string | undefined): boolean {
+  if (entry === undefined) return false;
+  if (import.meta.url === pathToFileURL(entry).href) return true;
+  // npm link and other launchers may invoke a symlink whose path differs from
+  // the real module URL. Compare the resolved target too.
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return false;
+  }
+}
+
 const entry = process.argv[1];
-if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) {
+if (isMainEntry(entry)) {
   void main().then((code) => {
     process.exitCode = code;
   }, (error: unknown) => {

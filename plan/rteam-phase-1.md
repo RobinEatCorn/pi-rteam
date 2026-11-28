@@ -6,7 +6,8 @@
 > 实施报告（任务组 2/3）：`plan/rteam-phase-1-task-groups-2-3-report.md`
 > 实施报告（任务组 4）：`plan/rteam-phase-1-task-group-4-report.md`
 > 实施报告（任务组 5）：`plan/rteam-phase-1-task-group-5-report.md`
-> 当前阶段：任务组 4、5 已完成；任务组 6（文档与验收）尚未完成。任务组 1 的部分残余验证项已随任务组 5 复验，仍有少量真实模型/UI 组合项。
+> 实施报告（任务组 6）：`plan/rteam-phase-1-task-group-6-report.md`
+> 当前阶段：任务组 4、5、6 均已完成；Phase 1 文档、示例、验收脚本和真实模型残余验证已完成。
 
 ---
 
@@ -198,11 +199,11 @@
 - **状态**：已完成，详见 `plan/rteam-phase-1-probe-report.md`。
 - **主要结论**：见 1.3。
 - **残余验证项**（不阻塞任务组 2，但必须在任务组 3/4/5 实现前完成）：
-  - [ ] RPC 模式下员工扩展调用 `ctx.compact()` 的真实行为：在安全点调度、compaction 完成、handoff、shutdown、supervisor/wrapper 续跑/重启。
+  - [x] RPC 模式下员工扩展调用 `ctx.compact()` 的真实行为：TUI 真实自动 compaction 已验证 handoff/shutdown/重启；RPC 中按 D2 写 task-boundary request，真实 pi 1.7.0 + flash 已验证 `compactSelf` 成功并创建新代；RPC 自动 supervisor 已真实验证。
   - [x] 严格 `--tools` allowlist 与员工扩展工具的兼容性：1.7.0 真实 delegate 已用生成扩展 + `--tools` 调用 `rteam action=list` 并成功返回；`rteam` 仍由核心强制加入。
   - [x] 每个 compact 事件一代在 TUI 中的多次重启路径：`session_compact` → 最近安全点 handoff → 新代 → 自动继续；真实 TUI 已验证 gen3 → gen4 → gen5。
-  - [ ] RPC `consult` 临时 session 的最终消息提取、UI 自动拒绝、临时文件清理。
-  - [ ] 若以上任一项失败，按第 3 节汇报，不擅自改变宏观决策。
+  - [x] RPC `consult` 临时 session 的最终消息提取、UI 自动拒绝、临时文件清理：真实 flash consult 返回预期文本；真实 UI confirm 被自动取消并记录 warning；目标 session hash 不变；临时目录清理。
+  - [x] 没有残余失败项；D2 仍作为已记录的推荐路径，不存在静默降级。
 
 ---
 
@@ -414,12 +415,13 @@
   - 崩溃或中断不会丢失旧代或破坏 current pointer；
   - 连续 compact 不会无限重启（有上限和明确错误）。
 
-### 📦 任务组 6：文档、示例与验收
+### ✅ 任务组 6：文档、示例与验收
 
 - **难度评级**：⭐ [简单]
+- **状态**：已完成（2026-11）。
 - **目标**：让用户能安装、理解和使用 rteam，并完成端到端验收。
 - **具体行动项**：
-  - [ ] README：
+  - [x] README：
     - 安装/构建/链接 `rteam` 命令；
     - 要求 pi >= 1.7.0；
     - `.rteam` 目录结构；
@@ -437,8 +439,8 @@
       - Windows symlink 权限/回退方案；
       - provider 缓存 TTL；
       - 连续 compact 多次重启的行为。
-  - [ ] 示例员工配置：保持职责中立，只展示“如何配置 AGENTS/模型/工具/技能”，不暗示固定岗位分工。
-  - [ ] 端到端验收清单：
+  - [x] 示例员工配置：保持职责中立，只展示“如何配置 AGENTS/模型/工具/技能”，不暗示固定岗位分工。
+  - [x] 端到端验收清单：
     - `rteam init`
     - `rteam recruit`
     - `rteam chat`
@@ -450,8 +452,21 @@
     - 并发 delegate/chat 的 FIFO 行为
     - 咨询不污染 session
     - 严格工具 allowlist 生效
-  - [ ] 构建与测试脚本；确保 `rteam` 可执行文件在 PATH 中可用。
-  - [ ] 在计划/README 中记录任务组 1 的残余验证结果。
+  - [x] 构建与测试脚本；确保 `rteam` 可执行文件在 PATH 中可用。
+  - [x] 在计划/README 中记录任务组 1 的残余验证结果。
+- **实现位置（2026-11）**：
+  - `README.md`：完整安装、目录、命令、权限、工具、隔离、RPC、compact、缓存和限制文档；
+  - `examples/neutral-employee/`：中性 `AGENTS.md`、`settings.json`、示例技能；
+  - `examples/README.md`：模型、工具、技能、权限配置示例；
+  - `docs/acceptance.md`：端到端验收清单、真实模型记录和任务组 1 残余验证；
+  - `scripts/acceptance.sh` + `package.json` 的 `npm run acceptance`：确定性 fake-pi 验收；
+  - `src/cli.ts` + `test/cli.test.ts`：修复并测试通过 npm link/symlink 启动 CLI 的入口识别。
+- **验证**：
+  - `npm test` 80 项通过；`npm run typecheck`、`npm run build`、`npm run acceptance` 通过。
+  - `npm link` 后 `rteam --help` 在 PATH 中可用；symlink 入口有回归测试。
+  - 真实 pi 1.7.0 + `deepseek/deepseek-flash` 完成 RPC `compact_self`（generation 1 → 2，`compactSelf:true`）、consult 快照哈希不变、真实扩展 UI confirm 自动取消、临时目录清理。
+  - 任务组 5 已记录真实 TUI gen3 → gen4 → gen5、RPC supervisor gen1 → gen3。
+- **说明**：示例不预设岗位/层级；已知限制包括 bash 保护边界、凭据可读、OAuth 竞争、Windows symlink、provider cache TTL、连续 compact 重启、RPC task-boundary compact 等。
 - **验收标准**：
   - 新用户按 README 可以从零创建公司并跑通完整流程；
   - 文档明确说明“插件不预设职责”；

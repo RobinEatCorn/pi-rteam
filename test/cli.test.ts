@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -167,6 +167,20 @@ test("CLI full loop with a fake pi: delegate, consult, compact, status, chat", (
     result = run(root, ["history", "alice", "--json"], env);
     assert.equal(result.status, 0, result.stderr);
     assert.equal((JSON.parse(result.stdout) as unknown[]).length, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("CLI entrypoint works when invoked through a symlink", () => {
+  const root = mkdtempSync(join(tmpdir(), "rteam-cli-link-"));
+  const link = join(root, "rteam");
+  try {
+    symlinkSync(CLI, link);
+    const result = spawnSync(link, ["--help"], { encoding: "utf8", timeout: 30_000 });
+    assert.equal(result.error, undefined, String(result.error));
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage: rteam/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

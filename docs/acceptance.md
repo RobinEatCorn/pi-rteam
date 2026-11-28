@@ -1,0 +1,321 @@
+# rteam Phase 1 — End-to-end acceptance
+
+> Status: Phase 1 acceptance complete.
+> Date: 2026-11-28.
+> Environment: Linux, Node.js 24.16.0, pi 1.7.0.
+> Real-model checks: `deepseek/deepseek-flash`.
+> Test suite: 80 tests.
+
+This document is the operator-facing checklist and the record of the final
+verification. It is intentionally separate from the design plan and the
+implementation reports.
+
+---
+
+## 1. Prerequisites
+
+- `node --version` is >= 20.
+- `pi --version` is >= 1.7.0 and `pi` is on `PATH`.
+- `~/.pi/agent/auth.json` can authenticate the selected model, or
+  `--global-agent-dir` points at a directory containing working
+  `auth.json`/`models.json`.
+- A model is available (`pi models`).
+- The workspace is writable.
+- For interactive checks, run in a real terminal; the automated fake-TUI checks
+  use `RTEAM_ALLOW_NON_TTY=1`.
+
+---
+
+## 2. Automated acceptance
+
+From the repository:
+
+```bash
+npm install
+npm run acceptance
+```
+
+`npm run acceptance` performs:
+
+1. `npm run typecheck`
+2. `npm test` (80 tests, fake pi, no network)
+3. `npm run build`
+4. executable check on `dist/cli.js`
+5. a temporary fake-pi company smoke flow:
+   - `init`
+   - `recruit`
+   - `show` and strict allowlist inspection
+   - `delegate`
+   - `consult` plus target-session hash check
+   - `status`
+   - manual `compact` → generation 2
+   - `history`
+   - automatic mid-run compaction → generation 2 with one restart
+   - RPC `compact_self` request → generation 2
+   - fake TUI handoff → chat restart and generation 3
+   - permission update inspection
+
+Expected final line:
+
+```text
+acceptance: PASS
+```
+
+The script uses `test/fixtures/fake-pi.mjs`; it does not call a model provider.
+
+---
+
+## 3. Checklist and results
+
+### 3.1 Company and profile
+
+| Check | Result | Evidence |
+|---|---|---|
+| `rteam init` creates a company | ✅ | automated smoke; `test/company.test.ts` |
+| `rteam recruit` creates a complete agentDir profile | ✅ | automated smoke; `test/scaffold.test.ts` |
+| employee name validation and duplicate rejection | ✅ | `test/scaffold.test.ts` |
+| atomic JSON/session writes | ✅ | `test/atomic.test.ts`; generation builder |
+| `list`, `show`, `history` read-only views | ✅ | automated smoke; CLI tests |
+| `update` preserves generation pointer | ✅ | `test/operations.test.ts` |
+| `fire` preserves sessions; purge requires confirmation | ✅ | `test/operations.test.ts` |
+
+Expected profile files are present:
+
+```text
+AGENTS.md
+settings.json
+employee.json
+auth.json / models.json
+skills/
+extensions/rteam-agent.ts
+sessions/gen-0001.jsonl
+```
+
+The generated employee directory can be passed directly to
+`pi --agent-dir <employeeDir>`.
+
+### 3.2 Collaboration commands
+
+| Check | Result | Evidence |
+|---|---|---|
+| `delegate` returns one final answer | ✅ | automated smoke; runtime tests; real flash |
+| `consult` returns one answer and does not write target | ✅ | automated hash check; real flash hash check |
+| `compact` creates a new generation | ✅ | automated smoke; runtime tests |
+| `chat` opens a TUI and handles handoff | ✅ | fake-TUI smoke; real TUI in task group 5 |
+| `status` reports idle/busy and context | ✅ | automated smoke; runtime tests |
+| timeouts and provider errors are failures | ✅ | RPC/runtime tests |
+| RPC UI dialogs are auto-cancelled | ✅ | RPC tests; real UI probe below |
+
+### 3.3 Generations
+
+| Check | Result | Evidence |
+|---|---|---|
+| initial employee starts at generation 1 | ✅ | scaffold/company tests |
+| ordinary delegate/consult/chat/model change does not create a generation | ✅ | runtime tests; generation records |
+| manual compact creates one new generation | ✅ | automated smoke; real self-compact |
+| every observed automatic compact event creates a generation | ✅ | fake mid-run; real RPC gen1→3; real TUI gen3→5 |
+| old generation files remain archived | ✅ | history tests; real runs |
+| current file missing falls back to newest valid generation | ✅ | `test/generation-builder.test.ts` |
+| half-written generation does not become current | ✅ | atomic/generation tests |
+| repeated compaction is bounded | ✅ | max-generation/max-restart tests |
+
+### 3.4 Permissions and tools
+
+| Check | Result | Evidence |
+|---|---|---|
+| default `delegate`, `consult`, `compactSelf` allowed | ✅ | `test/agent-extension.test.ts` |
+| default `compactOthers`, `manage` denied | ✅ | `test/agent-extension.test.ts` |
+| self compact uses `compactSelf`, not `compactOthers` | ✅ | agent-extension tests; real self request |
+| employee tool identity cannot be spoofed by arguments | ✅ | wrapper identity tests; agent-extension tests |
+| strict `--tools` computed and `rteam` forced | ✅ | tools tests; automated show; real pi |
+| extension tools must be declared | ✅ | tools tests; real wrapper/extension |
+| write/edit guard blocks `.rteam` | ✅ | guard/agent-extension tests; real UI probe setup |
+| bash guard is only heuristic | documented | guard tests and known limitations |
+| `compact_self` RPC request is consumed at task boundary | ✅ | automated smoke; real gen1→2 |
+| JSON/print `compact_self` is explicitly rejected | ✅ | agent-extension tests |
+| model and tool update does not rewrite `employee.json` generation | ✅ | operations tests |
+
+### 3.5 Concurrency and isolation
+
+| Check | Result | Evidence |
+|---|---|---|
+| two delegates to one employee do not interleave | ✅ | `test/lock.test.ts`; `test/runtime.test.ts` |
+| FIFO lock releases on process death | ✅ | cross-process lock tests |
+| consult does not take the target write lock | ✅ | consult snapshot tests; real hash |
+| consult trims a torn trailing line | ✅ | `test/runtime.test.ts` |
+| `.pi` extensions/settings/skills are ignored with `-na` | ✅ | probe report; real pi profile |
+| workspace root `AGENTS.md` remains visible | documented | probe report; known limitations |
+| auth/models symlink behavior | ✅ | scaffold tests; probe report |
+| Windows symlink fallback and warning | documented/tested fallback | scaffold tests |
+
+### 3.6 Build, install, documentation
+
+| Check | Result | Evidence |
+|---|---|---|
+| `npm run typecheck` | ✅ | final run |
+| `npm test` | ✅ 80/80 | final run |
+| `npm run build` | ✅ | final run |
+| `dist/cli.js` is executable | ✅ | acceptance script |
+| `rteam` command can be placed on PATH | ✅ | `npm link` / package `bin` |
+| README covers install, commands, permissions, tools, isolation, compaction, limits | ✅ | this repository |
+| neutral example profile exists | ✅ | `examples/neutral-employee/` |
+| acceptance checklist exists | ✅ | this document |
+| task group 1 residual results recorded | ✅ | section 4 |
+
+---
+
+## 4. Task group 1 residual verification
+
+The original residual items were:
+
+1. RPC/TUI employee extension compaction behavior: safe-point scheduling,
+   compaction completion, handoff, shutdown, supervisor/wrapper restart.
+2. Strict `--tools` allowlist compatibility with the generated employee
+   extension.
+3. Real TUI multiple compaction/restart path.
+4. RPC consult final-message extraction, UI auto-reject, and temp cleanup.
+
+### 4.1 TUI and RPC compaction
+
+**TUI (real pi 1.7.0 + flash).** One `rteam chat` session auto-compacted
+gen3 → gen4 → gen5. Each `session_compact` wrote a handoff; the wrapper built the
+next generation and restarted the TUI with the continuation prompt. The task
+finished and `/quit` exited 0. See
+[`plan/rteam-phase-1-task-group-5-report.md`](../plan/rteam-phase-1-task-group-5-report.md).
+
+**RPC supervisor (real pi 1.7.0 + flash).** A `delegate` reading a large file
+produced a mid-run compaction (gen1 → gen2) and a post-run compaction
+(gen2 → gen3), returned one final answer, and reported `restarts=1`,
+`generations=3`.
+
+**RPC `compact_self` (real pi 1.7.0 + flash).** A fresh employee read a large
+file, then called:
+
+```json
+{"action": "compact", "target": "self"}
+```
+
+The extension wrote `sessions/compact-request.json`; the delegate supervisor
+consumed it at the task boundary, ran RPC `compact`, and committed generation 2.
+Observed result:
+
+```text
+text: SELF-COMPACT-RPC-DONE
+generation: 2
+compactions: 1
+compactSelf: true
+stopReason: stop
+```
+
+The employee's `compaction.enabled` was false; `compaction.keepRecentTokens` was
+set to 1000 so manual compaction had history to summarize. With a larger
+`keepRecentTokens`, pi legitimately returned `Nothing to compact (session too
+small)` and rteam did not create an empty generation.
+
+### 4.2 Strict tools and generated extension
+
+The real generated wrapper loaded under a computed strict allowlist, including
+`rteam`. Real RPC and TUI calls to `rteam action=list` succeeded, and nested
+delegate/consult calls worked. This was verified in task group 4 and reused by
+the real supervisor runs.
+
+### 4.3 RPC consult and UI auto-reject
+
+A real flash consultation:
+
+```bash
+rteam consult frank --question "Reply with exactly CONSULT-FLASH-OK ..."
+```
+
+returned `CONSULT-FLASH-OK`. The target session hash and mtime were unchanged,
+and no `rteam-consult-*` temporary directory remained.
+
+For UI auto-reject, a temporary employee extension installed a
+`before_agent_start` handler that called:
+
+```ts
+await ctx.ui.confirm("rteam UI probe", "...");
+```
+
+A real `rteam consult` returned:
+
+```text
+text: CONSULT-UI-OK
+uiWarnings:
+  - Auto-cancelled extension dialog "confirm" (rteam UI probe)
+```
+
+The target session hash was unchanged and no temporary consult directory
+remained. The same extension was also exercised through a real delegate; it
+returned the expected answer with the same UI warning. This proves the RPC runner
+does not hang on an extension dialog.
+
+### 4.4 Unresolved residual items
+
+None of the task group 1 residual items remain as functional blockers for Phase
+1. The design decision D2 (TUI `ctx.compact()` versus the RPC task-boundary
+request) is still a documented design choice; the implementation does not
+silently downgrade it. See the task group 4 and 5 reports.
+
+---
+
+## 5. Real-model command record
+
+These commands were used for the final checks. Paths and employee names are
+examples; create a fresh temporary workspace for a repeat run.
+
+```bash
+mkdir /tmp/rteam-accept-real && cd /tmp/rteam-accept-real
+rteam init
+rteam recruit worker --model deepseek/deepseek-flash
+rteam update worker --setting compaction.enabled=false
+rteam update worker --setting compaction.keepRecentTokens=1000
+
+# Grow a session, then request self-compaction through the employee tool.
+rteam delegate worker \
+  --task "Read a large file, then reply with exactly SELF-COMPACT-SETUP-DONE."
+rteam delegate worker \
+  --task 'Use the rteam tool with action="compact" target="self", then reply exactly SELF-COMPACT-RPC-DONE.' \
+  --json
+rteam history worker
+
+# Snapshot consultation and temp cleanup.
+rteam consult worker --question "Reply with exactly CONSULT-FLASH-OK and nothing else." --json
+```
+
+For UI auto-reject, install a temporary profile extension with a
+`before_agent_start` `ctx.ui.confirm` call, then run a normal `rteam consult` and
+check `uiWarnings`. Do not ship that probe extension in an employee profile.
+
+For TUI multi-compaction, enable automatic compaction and use a large-enough
+session:
+
+```bash
+rteam update worker \
+  --setting compaction.enabled=true \
+  --setting compaction.reserveTokens=990000 \
+  --setting compaction.keepRecentTokens=1000
+rteam chat worker --max-restarts 3
+```
+
+The final automated, credential-free check is always:
+
+```bash
+npm run acceptance
+```
+
+---
+
+## 6. Known limitations and acceptance boundaries
+
+Acceptance does not claim:
+
+- OS-level isolation from employees;
+- credential secrecy from employees;
+- a guarantee of provider prompt-cache hits;
+- safe concurrent external pi processes against one employee;
+- true protection against arbitrary shell writes to `.rteam`;
+- multi-company support.
+
+These are listed in the README and the Phase 1 plan. They are intentional Phase 1
+boundaries, not silent behavior.

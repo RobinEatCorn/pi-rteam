@@ -1,154 +1,476 @@
 # rteam
 
-Persistent multi-agent team harness for the pi coding agent.
+Persistent multi-agent team harness for the [pi coding agent](https://pi.dev).
 
-This repository currently contains **Phase 1, task groups 2 through 5**: the core
-data model, `.rteam` scaffolding, employee profiles, permissions, generation
-metadata, strict tool allowlists, the administrative CLI, the cross-process
-employee lock, the RPC runner, `delegate`/`consult`/`compact`/`chat`/`status`,
-the employee-side `rteam-agent` tool with permission and path guards, and the
-generation supervisor for automatic compaction and safe-point continuation.
-Task group 6 (final documentation and acceptance checklist) remains.
+rteam gives every employee an isolated, persistent pi `agentDir` profile and adds
+a small collaboration layer around it: synchronous delegation, snapshot
+consultation, safe-point compaction, generation files, cross-process locks, and
+an employee-side `rteam` tool. It does **not** prescribe roles, managers, teams,
+or reporting relationships. The operator configures all of that.
+
+This repository implements **Phase 1**. The design and implementation history are
+in [`plan/rteam-phase-1.md`](plan/rteam-phase-1.md) and the reports under
+[`plan/`](plan/). Phase 1 does not modify pi core.
+
+---
 
 ## Requirements
 
-- Node.js >= 20
-- pi >= 1.7.0 for running employees (`--agent-dir` support)
+- **Node.js >= 20**
+- **pi >= 1.7.0** on `PATH` (for `--agent-dir` support)
+- Provider credentials configured for pi, normally in `~/.pi/agent/auth.json`
+- A provider/model available to pi (see `pi models`)
+
+rteam invokes the `pi` executable. To use a different executable, set
+`RTEAM_PI_BIN=/absolute/path/to/pi`.
+
+---
+
+## Install
+
+```bash
+git clone <this-repository>
+cd rteam
+npm install
+npm run build
+npm link                 # exposes the rteam command on PATH
+rteam --help
+```
+
+`npm run build` compiles `src/` to `dist/` and makes `dist/cli.js` executable.
+`npm link` is the recommended development install. A global install also works:
+
+```bash
+npm install -g .
+rteam --help
+```
+
+If you do not want to link globally, use `node /absolute/path/to/rteam/dist/cli.js`
+in every example below.
+
+For a deterministic local check that does not call a model:
+
+```bash
+npm run acceptance
+```
+
+This builds, runs the test suite, and executes a fake-pi end-to-end smoke test.
+The detailed checklist is in [`docs/acceptance.md`](docs/acceptance.md).
+
+---
 
 ## Quick start
 
 ```bash
-npm install
-npm run build
-npm link   # optional: exposes the `rteam` command
+mkdir my-team
+cd my-team
 
-mkdir my-team && cd my-team
 rteam init
-rteam recruit alice --description "neutral example employee"
+rteam recruit alice \
+  --description "Neutral example employee" \
+  --model deepseek/deepseek-flash
+
 rteam list
 rteam show alice
+
+rteam delegate alice --task "Reply with exactly QUICKSTART-OK and nothing else."
+rteam consult alice --question "In one sentence, what is this workspace?"
+rteam compact alice
+rteam history alice
+rteam status alice
 ```
 
-The employee directory is a normal pi `agentDir` profile:
+Open an interactive session:
+
+```bash
+rteam chat alice
+```
+
+`rteam init` creates `.rteam/` in the current workspace. rteam discovers an
+existing company by walking up from the current directory. Run commands from the
+workspace, not from inside `.rteam/`.
+
+Every employee starts at generation 1. An ordinary delegate, consult, chat, or
+model change does **not** create a generation. A real compaction does.
+
+The generated employee role is intentionally neutral. Edit
+`.rteam/employees/alice/AGENTS.md`, `settings.json`, `employee.json`, skills, and
+permissions to define what that employee is for. See
+[`examples/README.md`](examples/README.md).
+
+---
+
+## What rteam does and does not do
+
+rteam provides:
+
+- a company directory (`.rteam/`) under the workspace;
+- one persistent pi profile per employee;
+- a human CLI for administration and synchronous collaboration;
+- an employee-side `rteam` tool with permission checks and path guards;
+- a FIFO cross-process lock per employee;
+- a short-lived RPC process per non-interactive operation;
+- one session file per generation, with archived old generations;
+- automatic safe-point generation transitions when compaction is enabled.
+
+rteam does **not** provide:
+
+- container or OS-level sandboxing;
+- a preset organization chart or role hierarchy;
+- an automatic planner that decides who should do what;
+- multi-company switching or cross-workspace company sharing;
+- credential isolation from employee processes;
+- a resident RPC supervisor (each non-interactive call is a short-lived process).
+
+---
+
+## Directory layout
 
 ```text
 .rteam/
   company.json
-  employees/alice/
-    AGENTS.md
-    settings.json
-    employee.json
-    auth.json -> ~/.pi/agent/auth.json
-    models.json -> ~/.pi/agent/models.json
-    skills/
-    extensions/
-      rteam-agent.ts
-    sessions/gen-0001.jsonl
+  employees/
+    alice/
+      AGENTS.md              # operator-written instructions
+      settings.json          # pi settings, model, tools, compaction
+      employee.json          # authoritative metadata and generation pointer
+      auth.json -> ~/.pi/agent/auth.json
+      models.json -> ~/.pi/agent/models.json
+      skills/
+      extensions/
+        rteam-agent.ts       # generated thin rteam wrapper
+                          # optional custom *.ts extensions
+      sessions/
+        gen-0001.jsonl
+        gen-0002.jsonl
+        handoff.json         # transient chat handoff
+        compact-request.json # transient RPC compact_self request
+  locks/
+    alice/
+      queue/
+      held/
 ```
 
-`rteam recruit` links `auth.json`/`models.json` from `~/.pi/agent` by default; use
-`--global-agent-dir <dir>` or `RTEAM_GLOBAL_AGENT_DIR` to point elsewhere.
+The employee directory is a normal pi `agentDir` profile. It can be opened
+directly with:
 
-`rteam recruit` does not assign an organizational role. The operator decides
-the employee's model, instructions, tools, skills, permissions, and how work is
-delegated.
+```bash
+pi --agent-dir .rteam/employees/alice --session .rteam/employees/alice/sessions/gen-0001.jsonl
+```
 
-## Administrative commands
+rteam-managed commands add `-na`, the current generation, and the computed strict
+tool allowlist. Directly opening the profile bypasses rteam locking and
+generation management; use that only for inspection.
+
+`employee.json` is authoritative. Do not copy an `employee.json` template over a
+generated profile. `rteam show`, `rteam update`, and the core data layer keep its
+generation pointer consistent.
+
+---
+
+## CLI reference
+
+All commands accept `--json` where shown. Exit codes are `0` for success, `1` for
+a runtime/task error, and `2` for command-line usage errors. `rteam chat` maps a
+child signal to `128 + signal number`.
+
+### Company and employee administration
 
 ```text
-rteam init
-rteam list [--all]
-rteam show <name>
-rteam history <name>
+rteam init [--json]
+rteam list [--all] [--json]
+rteam show <name> [--json]
+rteam history <name> [--json]
 rteam recruit <name> [options]
 rteam update <name> [options]
-rteam fire <name> [--purge --yes]
-rteam delegate <name...> --task <text> [--max-generations 8]
-rteam consult <name...> --question <text>
-rteam compact <name>
-rteam chat <name> [--max-restarts 8]
-rteam status [name]
+rteam fire <name> [--purge --yes] [--json]
 ```
 
-Run `rteam <command> --help` for options.
+`init` creates `.rteam/company.json` and `employees/` atomically. It refuses to
+overwrite an initialized company. Empty `.rteam/` directories can be initialized.
 
-## RPC execution model
+`list` shows active employees by default; `--all` includes inactive employees.
+`show` prints metadata, effective permissions and tools, and credential/resource
+status. `history` inspects every generation file and its compaction count.
 
-Non-interactive work uses a short-lived `pi --mode rpc` subprocess per call:
+`recruit` options:
 
 ```text
-pi --mode rpc -na --agent-dir <employeeDir> --session <absolute-file> --tools <allowlist>
+--description <text>
+--model <provider/model>
+--permission <name=true|false>     repeatable
+--tool-allow <name>                repeatable
+--tool-deny <name>                 repeatable
+--tool-extension <name>            repeatable
+--skill <dir>                      directory containing SKILL.md
+--agents <file>                    replace the neutral AGENTS.md
+--global-agent-dir <dir>           credential source (default: ~/.pi/agent)
+--json
 ```
 
-`delegate`, `compact`, and `chat` take the employee's cross-process FIFO lock.
-`consult` copies a trimmed snapshot of the current session to a temporary file
-and never writes back to the employee session. RPC extension dialogs are
-automatically cancelled so a task cannot hang waiting for a human.
+`update` options:
 
-`rteam chat` requires an interactive TTY. It inherits the terminal, waits for
-the extension handoff marker in `sessions/handoff.json`, builds the next
-generation, and restarts the TUI. The handoff shape is:
-
-```json
-{"ok": true, "reason": "threshold", "compactionId": "...", "continueWith": "...", "at": 0}
+```text
+--description <text>
+--model <provider/model>
+--clear-model
+--permission <name=true|false>     repeatable
+--tool-allow <name>                replaces the allow list
+--tool-deny <name>                 replaces the deny list
+--tool-extension <name>            replaces the extension list
+--setting <key=json>               deep-merges one settings key; repeatable
+--agents <file>
+--skill <dir>
+--remove-skill <name>
+--json
 ```
 
-`continueWith` is submitted as the first message of the restarted TUI when a
-mid-run compaction interrupted the task. A post-run compaction captures the
-completed final answer, restarts without injecting another user message, and
-does not duplicate the answer.
+`update` never changes the generation pointer and never deletes sessions. It
+prints a cache-invalidation note when a change can invalidate the system prompt,
+tool prefix, or skill prompt.
 
-The wrapper sets `RTEAM_EMPLOYEE`, `RTEAM_COMPANY_DIR`, `RTEAM_WORKSPACE`, and
-`RTEAM_HANDOFF_PATH` for the employee extension. `RTEAM_ALLOW_NON_TTY=1` is reserved for test harnesses.
+`fire` marks the employee inactive and preserves all sessions. Permanent deletion
+requires both `--purge` and `--yes`:
 
-For tests or custom installations, set `RTEAM_PI_BIN` to the pi executable
-(or pass `piCommand` to the core runtime).
+```bash
+rteam fire alice
+rteam fire alice --purge --yes
+```
 
-## Employee-side `rteam` tool
+### Collaboration
 
-`rteam recruit` installs a generated wrapper at
-`.rteam/employees/<name>/extensions/rteam-agent.ts`. The wrapper carries the
-employee identity as constants and imports the actual extension from the
-installed rteam package. The model cannot select or spoof the caller identity
-through tool arguments; `RTEAM_EMPLOYEE` and the other environment variables are
-only auxiliary. `rteam recruit`, `rteam update`, `rteam chat`, and the
-`delegate`/`consult`/`compact` RPC commands refresh the wrapper when it is missing, stale, or points
-at a moved installation. A custom
-file without the `@rteam-generated` marker is left untouched.
+```text
+rteam delegate <name...> --task <text> [options]
+rteam consult <name...> --question <text> [options]
+rteam compact <name> [options]
+rteam chat <name> [options]
+rteam status [name] [options]
+```
 
-The extension registers one `rteam` tool with these actions:
+`delegate` options:
 
-| Action | Permission | Behavior |
+```text
+--task <text>                 required
+--from <name>                 caller shown to the target (default: human)
+--expected <text>             expected output / completion criteria
+--timeout <seconds>           default 600
+--lock-timeout <seconds>      wait limit for the employee lock
+--max-generations <n>         automatic generation restart limit (default 8)
+--json
+```
+
+Delegation is synchronous. Multiple targets run serially by default. The target
+gets a user message containing the caller, task, expected output, and a request
+for a concise final report. The caller receives the final assistant text, usage,
+generation, compaction count, restart count, and any RPC UI warnings.
+
+`consult` options:
+
+```text
+--question <text>             required
+--from <name>
+--concurrency <n>             parallel targets (default 4)
+--timeout <seconds>
+--json
+```
+
+Consultation copies a trimmed snapshot of the target's current session to a
+temporary file, runs a short-lived RPC process, and deletes the temporary
+directory. It never writes the target's session and takes no target write lock.
+The question asks for a one-shot answer without tool exploration. If the model
+chooses to use a tool anyway, the snapshot still protects the target session.
+
+`compact` options:
+
+```text
+--timeout <seconds>
+--lock-timeout <seconds>
+--json
+```
+
+It takes the employee write lock, runs RPC `compact`, closes the RPC process, and
+uses the B2 constructor to create the next generation. A tiny session or an
+already-compacted session is a pi no-op/error and does not create an empty
+generation. In particular, `Nothing to compact (session too small)` can happen
+when the recent-history setting is larger than the session; adjust
+`compaction.keepRecentTokens` if you deliberately want manual compaction.
+
+`chat` options:
+
+```text
+--max-restarts <n>            default 8
+--json                        print a summary after the TUI exits
+```
+
+`chat` requires interactive stdin/stdout and inherits the terminal. It takes the
+employee lock for the whole TUI lifecycle, including all generation restarts. The
+TUI writes `sessions/handoff.json` after a successful compaction; `rteam chat`
+builds the next generation, removes the handoff, and restarts. Set
+`RTEAM_ALLOW_NON_TTY=1` only for test harnesses; a normal non-TTY invocation
+fails clearly.
+
+`status` options:
+
+```text
+--all
+--json
+```
+
+`status` is read-only: it does not take the employee write lock. It combines the
+lock owner with short-lived RPC `get_state` / `get_session_stats` calls and
+reports busy state, current generation, model, context usage, tokens, cost, and
+recent errors. A failure for one employee does not prevent other statuses from
+being reported.
+
+---
+
+## Permissions
+
+Permissions are per employee and live in `employee.json`. They are independent
+of any role name.
+
+| Permission | Default | Allows |
 |---|---|---|
-| `list`, `show`, `history` | none | Read company/profile/generation data |
-| `delegate` | `delegate` | Run another active employee synchronously |
-| `consult` | `consult` | One-shot snapshot consultation; never writes the target session |
-| `compact` with `target: "self"` | `compactSelf` | Request safe-point self-compaction |
-| `compact` with another target | `compactOthers` | Run the target's compact flow with its lock |
-| `recruit`, `update`, `fire` | `manage` | Administrative operations; `fire` defaults to inactive |
+| `delegate` | on | Hand work to another employee |
+| `consult` | on | Ask a snapshot consultation |
+| `compactSelf` | on | Request compaction of the caller |
+| `compactOthers` | off | Compact another employee |
+| `manage` | off | `recruit` / `update` / `fire` through the employee tool |
 
-In TUI mode, `compact_self` records a request and calls `ctx.compact()` at
-`turn_end`; any successful `session_compact` writes `sessions/handoff.json` and
-requests shutdown, allowing `rteam chat` to build the next generation and
-restart. Automatic threshold/overflow compactions take the same path. The
-extension aborts the current run after the compaction safe point so the handoff
-compaction is the latest entry; the wrapper then creates one generation per
-event. In RPC/delegate mode, `compact_self` writes
-`sessions/compact-request.json`; `rteam delegate` consumes it after the task
-settles, runs RPC `compact` while the process is still alive, and commits the new
-generation before returning when there is compactable history. JSON/print mode returns an explicit unsupported
-error rather than silently downgrading.
+The human CLI has full administrative authority. Dangerous CLI operations such as
+`fire --purge` require explicit confirmation flags.
 
-The extension also installs a `tool_call` guard. `write`/`edit` (including
-nested `ctx.executeTool` calls) are blocked when the realpath-resolved target is
-inside `.rteam`. A best-effort `bash` heuristic blocks obvious commands that
-mention `.rteam` together with redirection or write-like commands. It is not a
-security boundary; scripts, child processes, and symlink tricks can bypass it.
+```bash
+rteam recruit alice --permission compact-others=true
+rteam update alice --permission manage=true
+rteam update alice --permission manage=false
+```
 
-## Compaction, generations, and continuation
+The employee-side `compact` action always resolves `target: "self"` through
+`compactSelf`; setting `compactOthers=true` cannot bypass the self permission.
+Delegating to oneself is rejected to avoid re-entering the same employee lock.
 
-Automatic compaction is **disabled by default** in generated employee settings.
-Enable it per employee with:
+---
+
+## Tool allowlists
+
+The effective tool list is computed from two sources:
+
+1. `settings.json` `defaultTools`, using pi's selection semantics:
+   - absent: pi's default `read,bash,edit,write`;
+   - plain names: replace the base set;
+   - `+name` / `-name`: add or remove from the base set;
+   - mixed plain and modifiers: plain names are the base, then modifiers apply.
+2. `employee.json` `tools`:
+   - `extensions`: add tools registered by this profile's extensions;
+   - `allow`: add plain names or `+name`; remove with `-name`;
+   - `deny`: remove names; deny wins over allow/extensions.
+
+The final list is passed verbatim as pi's strict `--tools` allowlist. `rteam` is
+always forced into the list with a diagnostic. This is stricter than relying on
+`settings.defaultTools` alone, because pi can auto-activate extension tools that
+are not in `defaultTools`.
+
+```bash
+# Use only read/edit/write, no shell, and keep the collaboration tool.
+rteam update alice \
+  --tool-deny bash \
+  --tool-extension rteam
+
+# Add a tool registered by a custom extension in this employee profile.
+rteam update alice \
+  --tool-extension rteam \
+  --tool-extension my_extension_tool
+
+# Inspect the computed result and diagnostics.
+rteam show alice
+rteam show alice --json
+```
+
+`--tool-allow`, `--tool-deny`, and `--tool-extension` replace their respective
+list; repeat the flag to provide every entry. Unknown tools are kept but warned
+about. A declared extension tool is treated as known even before the extension
+loads.
+
+Recommended starting point for a read-only employee:
+
+```bash
+rteam recruit reviewer --model deepseek/deepseek-flash
+rteam update reviewer --tool-deny bash --tool-deny edit --tool-deny write
+```
+
+The exact tools available also depend on the employee's installed extensions.
+Custom extensions are not a security boundary; review them before installing.
+
+---
+
+## Isolation and context
+
+Every rteam-managed pi launch uses:
+
+```text
+pi --mode rpc \
+  -na \
+  --agent-dir <employeeDir> \
+  --session <current-generation-file> \
+  --tools <computed-allowlist>
+```
+
+The TUI uses the same arguments without `--mode rpc`. The process cwd is the
+workspace root.
+
+- `-na` / `--no-approve` prevents workspace `.pi` extensions, settings, and
+  skills from being trusted or loaded.
+- The employee's own `extensions/`, `skills/`, `settings.json`, and `AGENTS.md`
+  load from its `agentDir`.
+- The workspace root `AGENTS.md` **is still loaded** as project context. This is
+  intentional in v1. `.pi/AGENTS.md` is not a project context file; the root
+  `AGENTS.md` is.
+- rteam does not use `--no-context-files` or rewrite the system prompt. Avoiding
+  those preserves pi's normal prompt/cache behavior, at the cost of exposing
+  workspace-level instructions to employees.
+- `auth.json` and `models.json` are symlinked to the global pi agent directory by
+  default. Use `--global-agent-dir` to change the source. If symlinks are not
+  available, the scaffold may copy the file and prints a plaintext-credential
+  warning.
+- The employee's generated `extensions/rteam-agent.ts` is a thin wrapper carrying
+  static identity constants. The model cannot supply its own caller identity.
+
+---
+
+## Execution, locking, and cancellation
+
+`delegate`, `compact`, and `chat` take a per-employee cross-process FIFO lock.
+The queue is ticket-based; a stale owner is recovered only when its process is
+gone. Live processes are never preempted. `consult` and `status` do not take the
+write lock.
+
+Non-interactive work is always `pi --mode rpc`; rteam does not use JSON/print mode
+for delegation. The RPC runner:
+
+- frames JSONL by LF only, with id-associated responses and event collection;
+- auto-cancels extension dialogs (`select`/`confirm`/`input`/`editor`) so a task
+  cannot wait forever for a human;
+- uses RPC `abort` for cancellation and graceful process shutdown;
+- closes stdin first, then escalates to SIGTERM/SIGKILL if required (never uses
+  SIGINT for timeout cancellation);
+- extracts final assistant text and usage from events, not from exit codes;
+- treats provider `error`, `length`, aborted runs, and missing final text as task
+  failures.
+
+RPC UI warnings are returned in JSON results and printed by the CLI. The employee
+can still see a warning that a dialog was denied.
+
+Consultation snapshots are append-only session reads. The reader trims a torn
+trailing JSONL line before copying. Normal and failure paths remove the temporary
+directory; a hard SIGKILL can leave one behind.
+
+---
+
+## Compaction, generations, and cache behavior
+
+Automatic compaction is **off by default** in newly generated employees. Enable
+it per employee when long sessions should transition automatically:
 
 ```bash
 rteam update alice --setting compaction.enabled=true
@@ -156,61 +478,268 @@ rteam update alice --setting compaction.reserveTokens=100000
 rteam update alice --setting compaction.keepRecentTokens=20000
 ```
 
-Non-interactive `delegate` resolves automatic compaction in the RPC supervisor:
+When pi performs a successful compaction, rteam creates a new generation:
 
-- a mid-run `compaction_end` is a safe point; rteam aborts the current run,
-  builds the next generation with the B2 constructor, and restarts with a
-  continuation prompt;
-- a post-run compaction captures the completed final answer at the safe point,
-  commits one generation, and returns that answer without continuing;
-- usage is aggregated across restarted runs and the caller receives only one
-  final result;
-- `--max-generations <n>` (default 8) bounds mid-task generation restarts.
+- **RPC supervisor**: a mid-run `compaction_end` is treated as a safe point.
+  rteam aborts the current run, builds the next generation, and restarts with a
+  continuation prompt. A post-run compaction captures the already completed final
+  answer, aborts at the safe point, creates the generation, and returns that
+  answer once without continuing.
+- **TUI**: any successful `session_compact` (manual threshold or overflow) writes
+  `sessions/handoff.json` with the compaction id and, for mid-task compactions, a
+  `continueWith` prompt. The extension aborts at the safe point; `rteam chat`
+  builds the generation and restarts the TUI.
+- Every observed compaction event creates one generation file. Old files remain
+  archived. Multiple compactions can therefore cause multiple restarts; the
+  default limits are 8 for `delegate --max-generations` and 8 for
+  `chat --max-restarts`.
+- Usage is aggregated across restarted RPC runs. The caller receives only one
+  final answer.
+- `overflow` recovery with `willRetry:true` follows the mid-task path. With
+  automatic compaction disabled, length/provider overflow is reported as a task
+  failure instead of being silently treated as success.
 
-`rteam chat` performs the same safe-point generation transition through
-`sessions/handoff.json`; continuation prompts are passed to the restarted TUI.
-Every actual compaction creates one generation file; old files remain archived.
-If `employee.json` points at a missing current session file, `loadEmployee`
-falls back to the newest valid archived generation, repairs the pointer
-atomically, and records a warning in `runtime.lastError`.
+The B2 constructor writes a new session containing the session header, the
+retained messages, and the compaction entry, with the old `systemMessage`
+removed so the current employee configuration regenerates the prompt. The current
+pointer is updated only after the new file is written and validated. If the
+current file is missing, `loadEmployee` falls back to the newest valid archived
+generation, repairs `employee.json` atomically, and records a warning.
 
-## Tool allowlists
+Generation reasons are `initial`, `compact`, `import`, and `repair`; old records
+are marked `archived`. `rteam history` shows file existence, validity, entry
+counts, and compaction counts.
 
-The effective allowlist is computed from `settings.json` (`defaultTools`) plus
-`employee.json` (`tools.allow`, `tools.deny`, `tools.extensions`). Plain names
-replace pi's default tool set; `+name` and `-name` modify it. The `rteam` tool is
-always forced into the final allowlist, and the resulting names are intended to
-be passed verbatim to `pi --tools`.
+### Cache notes
+
+Provider prompt caching is best-effort and provider-specific. rteam does not
+manage provider cache TTLs or retention tiers. Changes to `AGENTS.md`, system
+prompt settings, skill selection, tool allowlists, or the active model can
+invalidate the cached prefix. `rteam update` prints a cache-invalidation note for
+these changes. A generation transition also changes the session file and current
+prompt. Do not assume a cache hit after an update; this is a performance and cost
+consideration, not a generation or permission change.
+
+### `compact_self`
+
+The employee-side `rteam` tool supports `action=compact` with `target: "self"`:
+
+- TUI: records a request and calls `ctx.compact()` at the next safe point; the
+  resulting `session_compact` writes the handoff and exits for restart.
+- RPC/delegate: the tool writes `sessions/compact-request.json`; the delegate
+  supervisor consumes it after the task settles, runs RPC `compact` while the
+  process is still alive, and commits the new generation. This is a task-boundary
+  safe point, not a synchronous compact inside the tool call.
+- JSON/print mode is not supported for `compact_self`; run the employee through
+  rteam instead.
+
+This is the recommended D2 path from the probe report. It does not silently
+downgrade the RPC behavior: the request/consumption protocol is explicit and
+visible in the response.
+
+### Handoff and request files
+
+`handoff.json` is transient and written by the TUI extension:
+
+```json
+{
+  "ok": true,
+  "reason": "threshold",
+  "compactionId": "...",
+  "continueWith": "...",
+  "at": 0
+}
+```
+
+`continueWith` is injected as the first message of the restarted TUI for a
+mid-task compaction. A post-run compaction does not inject a duplicate task. A
+handoff with `ok:false` is preserved for diagnosis and causes `rteam chat` to
+fail clearly.
+
+`compact-request.json` is transient and written by the RPC `compact_self` tool:
+
+```json
+{
+  "schemaVersion": 1,
+  "employee": "alice",
+  "requestedAt": "2026-11-28T00:00:00.000Z",
+  "reason": "self",
+  "mode": "rpc"
+}
+```
+
+A stale request from a crashed prior task is removed before a new delegate starts.
+
+---
+
+## Employee-side `rteam` tool
+
+`rteam recruit` installs a generated wrapper at
+`.rteam/employees/<name>/extensions/rteam-agent.ts`. The wrapper imports the
+installed rteam extension and carries the employee name, workspace, company, and
+profile directory as constants. `rteam recruit`, `rteam update`, `rteam chat`, and
+the RPC commands refresh the wrapper when it is stale or points at a moved
+installation. A custom file without the `@rteam-generated` marker is left
+untouched.
+
+The extension registers one `rteam` tool:
+
+| Action | Permission | Behavior |
+|---|---|---|
+| `list`, `show`, `history` | none | Read company/profile/generation data |
+| `delegate` | `delegate` | Run another active employee synchronously |
+| `consult` | `consult` | Snapshot consultation; never writes the target session |
+| `compact` self | `compactSelf` | Safe-point self-compaction |
+| `compact` other | `compactOthers` | Compact another employee with its lock |
+| `recruit`, `update`, `fire` | `manage` | Administrative operations |
+
+The tool enforces permissions from the wrapper identity, not from tool arguments.
+Errors are returned as tool results with an `isError` flag and a structured error
+code, so the model can report or adjust instead of crashing the process.
+
+The extension also installs a `tool_call` guard:
+
+- `write` and `edit` are blocked when the realpath-resolved target is inside
+  `.rteam` (including nested `ctx.executeTool` calls and symlinked aliases).
+- A best-effort `bash` heuristic blocks obvious `.rteam` write commands
+  (redirection, `rm`, `cp`, `mv`, `tee`, `sed -i`, `ln`, ...).
+- The `bash` check is **not** a security boundary. Shell scripts, child
+  processes, encoded payloads, and symlink tricks can bypass it. Use OS/container
+  isolation when you need a real sandbox.
+
+---
+
+## Examples
+
+The [`examples/`](examples/) directory contains a neutral employee walkthrough:
+
+- `AGENTS.md` with no role or reporting assumptions;
+- `settings.json` showing model, tools, and compaction configuration;
+- a placeholder `skills/example-skill/SKILL.md`;
+- instructions for permissions, tools, skills, and models.
+
+None of the examples imply a fixed job title or hierarchy.
+
+---
+
+## Acceptance and residual verification
+
+The Phase 1 acceptance checklist is
+[`docs/acceptance.md`](docs/acceptance.md). It covers:
+
+- init, recruit, list/show/history, update, fire;
+- delegate, consult, compact, chat, status;
+- manual compact and automatic compaction generation transitions;
+- employee self-compaction and compact-other permissions;
+- each-compaction-one-generation behavior;
+- FIFO serialization for concurrent delegate/chat;
+- consult snapshot isolation;
+- strict tool allowlist behavior;
+- build, test, and PATH/executable checks.
+
+The deterministic command is:
+
+```bash
+npm run acceptance
+```
+
+The task-group 1 residual checks were re-run and recorded there:
+
+| Residual | Result |
+|---|---|
+| RPC/TUI safe-point compaction and handoff | Pass: real TUI auto-compaction gen3→4→5; real RPC self-compaction gen1→2; supervisor auto-compaction gen1→3 |
+| Strict `--tools` plus generated extension | Pass: real pi 1.7.0 employee extension loaded under the computed allowlist |
+| Real TUI multiple compaction restarts | Pass: one chat produced gen3→4→5 and continued the task |
+| RPC consult final extraction, UI auto-reject, temp cleanup | Pass: real flash consult returned the expected text; a real UI probe was auto-cancelled; target hash unchanged; temp directories cleaned |
+
+Real-model final checks use `deepseek/deepseek-flash`. The tests themselves use a
+fake pi and do not require provider credentials or network access.
+
+---
+
+## Known limitations
+
+These are Phase 1 boundaries, not silent fallbacks. The plan and probe report
+contain the design rationale.
+
+- **No OS/container sandbox.** The `.rteam` guard covers `write`/`edit` and only
+  heuristically checks `bash`. Employees can read `.rteam` files and can use
+  shell tricks to write it. Do not treat rteam as a security boundary.
+- **Credentials are visible to employees.** `auth.json` is a symlink to the
+  global credential file (or a plaintext copy fallback). An employee with
+  `read`/`bash` can read it.
+- **OAuth refresh locks do not span employee symlink paths.** Concurrent token
+  refreshes by different employees can race. v1 accepts this.
+- **Windows symlinks may require elevated privileges.** If symlink creation
+  fails, rteam may copy `auth.json`/`models.json` and prints a plaintext-copy
+  warning.
+- **Automatic compaction is off by default.** Enable it per employee. When it is
+  disabled, length/overflow compaction is not available and the task fails rather
+  than silently truncating.
+- **Provider prompt-cache TTL is not controlled by rteam.** Caches are
+  best-effort; updates to prompts, tools, skills, or models can invalidate the
+  prefix and increase cost. There is no rteam-level cache guarantee.
+- **Continuous compaction causes restarts.** A long task/chat can create many
+  generations. Limits are enforced (`--max-generations`/`--max-restarts`, default
+  8) and an over-limit task fails explicitly. TUI users may briefly see an
+  aborted turn at the safe point before the continuation run.
+- **One RPC stdout chunk with multiple already-queued post-run compaction events**
+  commits one generation from the latest event; normal pi serial compaction does
+  not trigger this race. Mid-run events are handled one per restart.
+- **`compact_self` in RPC is task-boundary compact.** It records a request and the
+  delegate supervisor consumes it after settle. It is not a synchronous
+  `ctx.compact()` inside the tool call. JSON/print mode rejects it explicitly.
+- **Manual `compact` can be a no-op.** pi can return
+  `Nothing to compact (session too small)` or `Already compacted`; rteam does not
+  fabricate an empty generation. Adjust `compaction.keepRecentTokens` if you
+  intentionally want a small-session manual compact.
+- **Consult temporary directories may survive SIGKILL.** Normal and error paths
+  clean up, but a killed process can leave `rteam-consult-*` under the OS temp
+  directory. Consult does not take the target write lock, so a snapshot reflects
+  the session at read time.
+- **External pi processes are not locked.** Locking covers rteam commands only.
+  Do not run a separate pi process against the same employee generation while a
+  delegate/chat is active.
+- **Workspace root `AGENTS.md` is visible.** `-na` blocks workspace `.pi`
+  resources, but context-file discovery still loads the workspace root
+  `AGENTS.md`. Project-level instructions can therefore affect employees.
+- **TTY requirement for chat.** `rteam chat` needs interactive stdin/stdout;
+  `RTEAM_ALLOW_NON_TTY=1` is only for tests.
+- **No multi-company support.** The company is discovered from the workspace; a
+  second company requires a separate workspace.
+- **No credential proxy or OS isolation.** These are deferred beyond Phase 1.
+
+---
 
 ## Development
 
 ```bash
+npm install
 npm run typecheck
 npm test
 npm run build
+npm run acceptance
 ```
 
-The test suite uses a temporary workspace, fake global credentials, and a fake
-`pi` process; it does not call a model provider. The RPC/lock/chat/auto-compaction
-tests exercise the same process boundaries as production. The suite currently
-contains 79 tests.
+- Production TypeScript is in `src/`; tests are in `test/`.
+- Build output is `dist/cli.js` and the library modules.
+- `npm test` uses `test/fixtures/fake-pi.mjs`; it does not call a model provider.
+- `npm run acceptance` adds deterministic CLI end-to-end checks on top of the
+  test suite.
+- Real-model checks require pi auth and are documented in
+  [`docs/acceptance.md`](docs/acceptance.md).
 
-## Known limitations
+The Phase 1 task-group reports:
 
-Documented in the Phase 1 plan and probe report:
+- [`plan/rteam-phase-1-probe-report.md`](plan/rteam-phase-1-probe-report.md)
+- [`plan/rteam-phase-1-task-groups-2-3-report.md`](plan/rteam-phase-1-task-groups-2-3-report.md)
+- [`plan/rteam-phase-1-task-group-4-report.md`](plan/rteam-phase-1-task-group-4-report.md)
+- [`plan/rteam-phase-1-task-group-5-report.md`](plan/rteam-phase-1-task-group-5-report.md)
+- [`plan/rteam-phase-1-task-group-6-report.md`](plan/rteam-phase-1-task-group-6-report.md)
+- [`plan/rteam-phase-1.md`](plan/rteam-phase-1.md)
 
-- `write`/`edit` are guarded against `.rteam`; `bash` is only protected by a
-  best-effort heuristic and cannot be fully constrained.
-- Employees can read shared credentials through the `auth.json` symlink.
-- Concurrent OAuth refreshes from different symlink paths do not share a lock.
-- Windows symlink creation may need elevated privileges; the scaffold falls
-  back to a plaintext copy with a warning.
-- Automatic compaction is disabled by default; enable it through employee
-  settings. The generation supervisor handles threshold and overflow compaction
-  events.
-- TUI automatic compaction aborts the current run at the compaction safe point
-  before restarting; this is intentional, but interactive users may briefly see
-  an aborted turn before the continuation prompt.
-- A single RPC run that emits multiple post-run compaction events before the
-  supervisor observes the first one commits one generation from the latest
-  event; mid-run events are handled one per restart.
+---
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
