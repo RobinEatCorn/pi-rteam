@@ -38,7 +38,7 @@ npm run acceptance
 `npm run acceptance` performs:
 
 1. `npm run typecheck`
-2. `npm test` (88 tests, fake pi, no network)
+2. `npm test` (90 tests, fake pi, no network)
 3. `npm run compile`
 4. executable check on `dist/cli.js`
 5. a temporary fake-pi company smoke flow:
@@ -154,7 +154,7 @@ The generated employee directory can be passed directly to
 | Check | Result | Evidence |
 |---|---|---|
 | `npm run typecheck` | ✅ | final run |
-| `npm test` | ✅ 88/88 | final run |
+| `npm test` | ✅ 90/90 | final run |
 | `npm run compile` | ✅ | final run |
 | `dist/cli.js` is executable | ✅ | acceptance script |
 | `rteam doctor` checks Node, pi, dist, credentials, workspace, locks | ✅ | `test/doctor.test.ts`; acceptance script |

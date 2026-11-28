@@ -244,7 +244,7 @@ export default createRteamAgentExtension({
 - **验收结果**：
   - `npm run test:install` 通过：tarball 安装、无 flag Git 安装、Git 回归对照均成功；
   - `rteam doctor` 在健康安装上退出 0；Node/pi/dist/workspace 问题会退出 1；
-  - `npm test` 88/88 通过（新增 8 项 doctor 测试）；
+  - `npm test` 90/90 通过（新增 10 项 doctor 测试）；
   - `npm run acceptance` 通过（验收脚本包含 doctor 检查）；
   - README 安装矩阵不含 `--install-links=true`，用户不会看到该 workaround。
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { initCompany } from "../src/company.js";
@@ -111,6 +111,54 @@ test("doctor diagnoses an invalid RTEAM_PI_BIN", () => {
     assert.match(getCheck(report, "pi-command").message, /RTEAM_PI_BIN/);
     assert.match(getCheck(report, "pi-command").message, /does not exist/);
     assert.equal(getCheck(report, "pi-version").status, "skip");
+  } finally {
+    rmSync(workspace.root, { recursive: true, force: true });
+  }
+});
+
+test("doctor fails for a non-executable RTEAM_PI_BIN", {
+  skip: process.platform === "win32",
+}, () => {
+  const workspace = makeWorkspace("rteam-doctor-pi-mode-");
+  try {
+    const piPath = join(workspace.root, "pi-no-exec");
+    writeFileSync(piPath, "#!/bin/sh\nprintf '1.7.0\\n'\n", "utf8");
+    chmodSync(piPath, 0o644);
+    const report = runDoctor({
+      cwd: workspace.root,
+      env: envFor(workspace.globalAgentDir, { RTEAM_PI_BIN: piPath }),
+      globalAgentDir: workspace.globalAgentDir,
+    });
+    assert.equal(report.ok, false);
+    assert.equal(getCheck(report, "pi-command").status, "error");
+    assert.match(getCheck(report, "pi-command").message, /not executable/);
+  } finally {
+    rmSync(workspace.root, { recursive: true, force: true });
+  }
+});
+
+test("doctor falls back to pi on PATH when RTEAM_PI_BIN is unset", {
+  skip: process.platform === "win32",
+}, () => {
+  const workspace = makeWorkspace("rteam-doctor-pi-path-");
+  try {
+    const binDir = join(workspace.root, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const piPath = join(binDir, "pi");
+    writeFileSync(piPath, "#!/bin/sh\nprintf '1.7.0\\n'\n", "utf8");
+    chmodSync(piPath, 0o755);
+    const env = { ...process.env, PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` };
+    delete env.RTEAM_PI_BIN;
+    const report = runDoctor({
+      cwd: workspace.root,
+      env,
+      globalAgentDir: workspace.globalAgentDir,
+    });
+    assert.equal(report.ok, true);
+    const command = getCheck(report, "pi-command");
+    assert.equal(command.status, "ok");
+    assert.equal(command.details?.source, "PATH");
+    assert.equal(getCheck(report, "pi-version").status, "ok");
   } finally {
     rmSync(workspace.root, { recursive: true, force: true });
   }
