@@ -167,24 +167,27 @@ export default createRteamAgentExtension({
   - `npm pack` tarball 安装可用。
 - **不需要重复探查**；后续直接进入发布物修复。
 
-### 📦 任务组 2：Release artifact 与构建一致性
+### ✅ 任务组 2：Release artifact 与构建一致性（已完成）
 
 - **难度评级**：⭐⭐ [中等]
+- **状态**：已完成（2026-11）。选择提交 `dist/`；实现与验证记录见 `docs/release.md`。
 - **目标**：让从 GitHub 获取的包包含可直接运行的 `dist/`，并保证它和 `src/` 一致。
 - **行动项**：
-  - [ ] 决定 artifact 策略。**推荐**：提交 `dist/` 到 Git（从 `.gitignore` 移除 `dist/`），并在 CI 中校验 `dist` 与源码一致。
-  - [ ] 添加 `scripts/check-dist.sh`：
+  - [x] 决定 artifact 策略：提交 `dist/` 到 Git（已从 `.gitignore` 移除 `dist/`），并在 CI 中校验 `dist` 与源码一致。
+  - [x] 添加 `scripts/check-dist.sh`：
     - 在干净临时目录执行 `npm ci && npm run build`；
-    - 比较临时 `dist/` 与仓库 `dist/`（哈希/`git diff --exit-code`）；
-    - 不一致则失败并提示运行 `npm run build`。
-  - [ ] 添加 `npm run release:check` = typecheck + test + build + check-dist + `npm pack --dry-run`。
-  - [ ] 确保 `dist/cli.js` 有可执行位（`chmod +x` 在 build 中已做）。
-  - [ ] 验证干净 clone 的 `npm install -g git+file://...` 能生成可用的 `rteam`。
-  - [ ] 如果最终选择 npm publish 而不是提交 dist，提供等价的 release tarball 流程，并验证 `npm install -g <tarball>`。
-- **验收**：
-  - 干净 clone 后不手工 build，`npm install -g` 可用；
-  - `npm run release:check` 通过；
-  - `dist` 漂移会让 CI 失败。
+    - 逐文件比较临时 `dist/` 与仓库 `dist/`；
+    - 不一致则失败并提示运行 `npm run build`；
+    - 额外检查 `dist/cli.js` 的可执行位和 shebang。
+  - [x] 添加 `npm run release:check` = typecheck + check-dist + test + build + `npm pack --dry-run`。check-dist 放在 test/build 之前，避免 `pretest`/build 掩盖过期 `dist`。
+  - [x] 确保 `dist/cli.js` 有可执行位（`npm run build` 中 `chmod +x`，Git 索引为 `100755`）。
+  - [x] 验证干净 clone 的 `npm install -g git+file://...` 能生成可用的 `rteam`。npm 11.13.0 需要 `--install-links=true`，原因见 `docs/release.md`。
+  - [x] 不选择 npm publish 作为唯一发布方式；tarball 流程已验证 `npm install -g <tarball>`。
+- **验收结果**：
+  - 干净 clone 不手工 build，Git 安装和 tarball 安装的 `rteam --version` 均为 `0.1.0`；
+  - `npm run release:check` 通过（typecheck、80/80 tests、check-dist、pack dry-run）；
+  - 人为制造 `dist` 漂移时 `check-dist` 以非零退出，CI 可据此失败；
+  - `npm run acceptance` 通过。
 
 ### 📦 任务组 3：CLI 安装路径与 `rteam doctor`
 
