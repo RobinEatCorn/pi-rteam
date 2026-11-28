@@ -413,3 +413,41 @@ function joinedCurrent(workspaceRoot: string): string {
   };
   return join(workspaceRoot, ".rteam", "employees", "alice", metadata.generation.currentFile);
 }
+
+test("RTEAM_APPLY_BEHAVIOR gates the extension and no behaviour flags are passed", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_APPLY_BEHAVIOR;
+  try {
+    recruitTestEmployee(workspace, "alice", { model: { provider: "p", modelId: "m" }, thinking: "high" });
+    const log = join(workspace.root, "behavior.log");
+    delete process.env.RTEAM_APPLY_BEHAVIOR;
+
+    await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "inspect", from: "bob" },
+      { piCommand: [process.execPath, FAKE_PI], env: fakeEnv(log), timeoutMs: 5_000 },
+    );
+    // The parent env must not leak into headless runs: delegate is authoritative.
+    process.env.RTEAM_APPLY_BEHAVIOR = "0";
+    const status = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(log),
+    });
+    assert.equal(status.target, "alice");
+
+    const starts = readLog(log).filter((entry) => entry.event === "start");
+    assert.ok(starts.length >= 2);
+    const rpcStarts = starts.filter((entry) => entry.mode === "rpc");
+    assert.deepEqual(rpcStarts.map((entry) => entry.applyBehavior), ["1", "0"]);
+    for (const entry of starts) {
+      const args = (entry.args ?? []) as string[];
+      assert.equal(args.includes("--model"), false, `unexpected --model in ${String(entry.mode)} args`);
+      assert.equal(args.includes("--thinking"), false, `unexpected --thinking in ${String(entry.mode)} args`);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_APPLY_BEHAVIOR;
+    else process.env.RTEAM_APPLY_BEHAVIOR = previous;
+    workspace.cleanup();
+  }
+});

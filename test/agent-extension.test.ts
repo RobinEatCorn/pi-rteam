@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
   createRteamAgentExtension,
+  type RteamExtensionModel,
+  type RteamModelRegistry,
   type RteamPiApi,
   type RteamToolContext,
   type RteamToolDefinition,
@@ -16,10 +18,23 @@ import { handoffPath } from "../src/handoff.js";
 import type { ConsultManyResult, CompactResult, DelegateResult } from "../src/runtime.js";
 import { makeWorkspace, recruitTestEmployee } from "./helpers.js";
 
+interface BehaviorStubs {
+  registry?: RteamModelRegistry;
+  currentModel?: RteamExtensionModel;
+  /** Return value of `setModel`; defaults to true. */
+  setModelResult?: boolean;
+  /** Current pi thinking level; defaults to "off". */
+  thinkingLevel?: string;
+}
+
 interface Harness {
   tool: RteamToolDefinition;
   handlers: Map<string, Array<(event: any, ctx: any) => unknown>>;
   api: RteamPiApi;
+  behavior: {
+    models: RteamExtensionModel[];
+    thinkingLevels: string[];
+  };
   calls: {
     delegate: Array<{ target: string; input: unknown; options: unknown }>;
     consult: Array<{ targets: string[]; input: unknown; options: unknown }>;
@@ -27,12 +42,23 @@ interface Harness {
   };
 }
 
-function makeHarness(workspaceRoot: string, name: string): Harness {
+function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs = {}): Harness {
   const identity = agentExtensionIdentity(workspaceRoot, name);
   const calls: Harness["calls"] = { delegate: [], consult: [], compact: [] };
+  const behavior: Harness["behavior"] = { models: [], thinkingLevels: [] };
+  let thinkingLevel = stubs.thinkingLevel ?? "off";
   const toolRef: { value?: RteamToolDefinition } = {};
   const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const api: RteamPiApi = {
+    setModel: async (model: RteamExtensionModel) => {
+      behavior.models.push(model);
+      return stubs.setModelResult ?? true;
+    },
+    getThinkingLevel: () => thinkingLevel,
+    setThinkingLevel: (level: string) => {
+      behavior.thinkingLevels.push(level);
+      thinkingLevel = level;
+    },
     registerTool(definition) {
       toolRef.value = definition;
     },
@@ -95,7 +121,7 @@ function makeHarness(workspaceRoot: string, name: string): Harness {
   });
   factory(api);
   assert.ok(toolRef.value);
-  return { tool: toolRef.value, handlers, api, calls };
+  return { tool: toolRef.value, handlers, api, behavior, calls };
 }
 
 function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
@@ -532,6 +558,156 @@ test("rteam tool exposes thinking and clearThinking for recruit/update", async (
   } finally {
     if (previous === undefined) delete process.env.RTEAM_GLOBAL_AGENT_DIR;
     else process.env.RTEAM_GLOBAL_AGENT_DIR = previous;
+    workspace.cleanup();
+  }
+});
+
+function behaviorRegistry(models: RteamExtensionModel[]): RteamModelRegistry {
+  return {
+    find: (provider, modelId) => models.find((model) => model.provider === provider && model.id === modelId),
+    getAvailable: () => [...models],
+    getAll: () => [...models],
+  };
+}
+
+function writeEmployeeSettings(workspaceRoot: string, name: string, settings: Record<string, unknown>): void {
+  const dir = join(workspaceRoot, ".rteam", "employees", name);
+  writeFileSync(join(dir, "settings.json"), `${JSON.stringify(settings)}\n`, "utf8");
+}
+
+function startCtx(
+  fake: ReturnType<typeof makeContext>,
+  registry: RteamModelRegistry,
+  model?: RteamExtensionModel,
+) {
+  return { ...fake.context, model, modelRegistry: registry } as unknown as RteamToolContext;
+}
+
+test("session_start applies the configured member model and thinking", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    writeEmployeeSettings(workspace.root, "alice", { defaultProvider: "p", defaultModel: "big", defaultThinkingLevel: "high" });
+    const target: RteamExtensionModel = { provider: "p", id: "big" };
+    const registry = behaviorRegistry([target, { provider: "p", id: "small" }]);
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    await fire(harness, "session_start", { reason: "startup" }, startCtx(fake, registry, { provider: "p", id: "small" }));
+
+    assert.deepEqual(harness.behavior.models.map((model) => `${model.provider}/${model.id}`), ["p/big"]);
+    assert.deepEqual(harness.behavior.thinkingLevels, ["high"]);
+    assert.deepEqual(fake.notifications, []);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("session_start skips work when the session already matches", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    writeEmployeeSettings(workspace.root, "alice", { defaultProvider: "p", defaultModel: "big", defaultThinkingLevel: "high" });
+    const target: RteamExtensionModel = { provider: "p", id: "big" };
+    const harness = makeHarness(workspace.root, "alice", { thinkingLevel: "high" });
+    const fake = makeContext("rpc", workspace.root);
+
+    await fire(harness, "session_start", { reason: "resume" }, startCtx(fake, behaviorRegistry([target]), target));
+
+    assert.deepEqual(harness.behavior.models, []);
+    assert.deepEqual(harness.behavior.thinkingLevels, []);
+    assert.deepEqual(fake.notifications, []);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("session_start does nothing when RTEAM_APPLY_BEHAVIOR=0", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_APPLY_BEHAVIOR;
+  try {
+    recruitTestEmployee(workspace, "alice");
+    writeEmployeeSettings(workspace.root, "alice", { defaultProvider: "p", defaultModel: "big", defaultThinkingLevel: "high" });
+    const target: RteamExtensionModel = { provider: "p", id: "big" };
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+    process.env.RTEAM_APPLY_BEHAVIOR = "0";
+
+    await fire(harness, "session_start", { reason: "startup" }, startCtx(fake, behaviorRegistry([target])));
+
+    assert.deepEqual(harness.behavior.models, []);
+    assert.deepEqual(harness.behavior.thinkingLevels, []);
+    assert.deepEqual(fake.notifications, []);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_APPLY_BEHAVIOR;
+    else process.env.RTEAM_APPLY_BEHAVIOR = previous;
+    workspace.cleanup();
+  }
+});
+
+test("session_start warns and keeps the current model when the configured model is missing", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    writeEmployeeSettings(workspace.root, "alice", { defaultProvider: "p", defaultModel: "ghost", defaultThinkingLevel: "high" });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+    const current: RteamExtensionModel = { provider: "p", id: "small" };
+
+    await fire(harness, "session_start", { reason: "startup" }, startCtx(fake, behaviorRegistry([current]), current));
+
+    assert.deepEqual(harness.behavior.models, []);
+    // Thinking must not be applied against the wrong (not applied) model.
+    assert.deepEqual(harness.behavior.thinkingLevels, []);
+    assert.equal(fake.notifications.length, 1);
+    assert.match(fake.notifications[0] ?? "", /p\/ghost.*not found/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("session_start warns and keeps the current model when credentials are missing", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    writeEmployeeSettings(workspace.root, "alice", { defaultProvider: "p", defaultModel: "big", defaultThinkingLevel: "low" });
+    const target: RteamExtensionModel = { provider: "p", id: "big" };
+    const harness = makeHarness(workspace.root, "alice", { setModelResult: false });
+    const fake = makeContext("rpc", workspace.root);
+
+    await fire(harness, "session_start", { reason: "startup" }, startCtx(fake, behaviorRegistry([target]), { provider: "p", id: "small" }));
+
+    assert.equal(harness.behavior.models.length, 1);
+    assert.deepEqual(harness.behavior.thinkingLevels, []);
+    assert.equal(fake.notifications.length, 1);
+    assert.match(fake.notifications[0] ?? "", /no credentials for p\/big/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("session_start applies thinking-only configuration and survives bad settings", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+    const registry = behaviorRegistry([]);
+
+    // thinking-only: no model is configured, so no model resolution happens.
+    writeEmployeeSettings(workspace.root, "alice", { defaultThinkingLevel: "max" });
+    await fire(harness, "session_start", { reason: "startup" }, startCtx(fake, registry));
+    assert.deepEqual(harness.behavior.models, []);
+    assert.deepEqual(harness.behavior.thinkingLevels, ["max"]);
+    assert.deepEqual(fake.notifications, []);
+
+    // Broken settings.json must not crash the session.
+    writeFileSync(join(workspace.root, ".rteam", "employees", "alice", "settings.json"), "{not json", "utf8");
+    await fire(harness, "session_start", { reason: "startup" }, startCtx(fake, registry));
+    assert.equal(harness.behavior.thinkingLevels.length, 1);
+    assert.equal(fake.notifications.length, 1);
+    assert.match(fake.notifications[0] ?? "", /could not read .*settings\.json/);
+  } finally {
     workspace.cleanup();
   }
 });

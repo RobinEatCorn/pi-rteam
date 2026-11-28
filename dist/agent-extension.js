@@ -1,4 +1,6 @@
 import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
+import { join } from "node:path";
+import { isPlainObject, readJsonIfExists } from "./fs-utils.js";
 import { hasPermission } from "./permissions.js";
 import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, } from "./employee.js";
 import { consultMany, compactEmployee, delegateEmployee, } from "./runtime.js";
@@ -22,6 +24,15 @@ const DEFAULT_OPERATIONS = {
     updateEmployee,
     fireEmployee,
 };
+/**
+ * `RTEAM_APPLY_BEHAVIOR=0` disables applying the employee model/thinking.
+ * rteam sets it for read-only `status` runs so status never writes a session.
+ * Unset means "apply" (a hand-run `pi` in the employee agentDir behaves like
+ * rteam, which is what Q1=A asks for).
+ */
+export function behaviorApplyEnabled(env = process.env) {
+    return env.RTEAM_APPLY_BEHAVIOR !== "0";
+}
 const ACTIONS = [
     "list",
     "show",
@@ -250,6 +261,151 @@ function isAbortedCompactionMessage(message) {
 }
 function managedHandoff() {
     return typeof process.env.RTEAM_HANDOFF_PATH === "string" && process.env.RTEAM_HANDOFF_PATH.length > 0;
+}
+// =========================================================================
+// Configured behaviour (employee model / thinking) — Phase 4 TG2B
+// =========================================================================
+function employeeSettingsPath(identity) {
+    return join(identity.employeeDir, "settings.json");
+}
+function modelKey(model) {
+    if (!model || typeof model.provider !== "string" || typeof model.id !== "string")
+        return undefined;
+    return `${model.provider}/${model.id}`;
+}
+function listRegistryModels(registry) {
+    const models = registry?.getAvailable?.() ?? registry?.getAll?.() ?? [];
+    return Array.isArray(models) ? models : [];
+}
+/** Resolve the configured model without ever inventing a custom/fallback model. */
+function resolveConfiguredModel(behavior, registry, current) {
+    const modelId = behavior.modelId;
+    if (modelId === undefined)
+        return {};
+    if (behavior.provider !== undefined) {
+        const found = registry?.find?.(behavior.provider, modelId);
+        if (found)
+            return { model: found };
+        const scanned = listRegistryModels(registry).find((entry) => entry.provider === behavior.provider && entry.id === modelId);
+        return scanned ? { model: scanned } : { error: `${behavior.provider}/${modelId}` };
+    }
+    // Bare model id: prefer the current provider, then a unique catalogue match.
+    const sameProvider = current?.provider
+        ? registry?.find?.(current.provider, modelId) ??
+            listRegistryModels(registry).find((entry) => entry.provider === current.provider && entry.id === modelId)
+        : undefined;
+    if (sameProvider)
+        return { model: sameProvider };
+    const matches = listRegistryModels(registry).filter((entry) => entry.id === modelId);
+    if (matches.length === 0)
+        return { error: modelId };
+    const only = matches[0];
+    if (matches.length === 1 && only !== undefined)
+        return { model: only };
+    return { error: `${modelId} (ambiguous across ${matches.map((entry) => entry.provider).join(", ")})` };
+}
+/**
+ * Apply the employee-level model/thinking override through pi's public API.
+ * Never throws: failures degrade to a warning plus "keep the current model".
+ * When the model cannot be applied, thinking is not applied either (it would be
+ * clamped against the wrong model); a thinking-only configuration still works.
+ */
+export async function applyConfiguredBehavior(options) {
+    const { settings, registry, currentModel, api } = options;
+    const behavior = readConfiguredBehavior(settings);
+    const warnings = [];
+    const result = { status: "skipped", warnings };
+    if (behavior.model === undefined && behavior.thinking === undefined)
+        return result;
+    if (behavior.model !== undefined) {
+        const resolved = resolveConfiguredModel(behavior, registry, currentModel);
+        if (resolved.error !== undefined) {
+            const current = modelKey(currentModel) ?? "(unknown)";
+            warnings.push(`rteam: configured model "${resolved.error}" was not found in the model catalogue; keeping ${current}.`);
+            return { status: "failed", warnings };
+        }
+        const target = resolved.model;
+        if (target === undefined)
+            return { status: "failed", warnings };
+        if (modelKey(target) !== modelKey(currentModel)) {
+            if (api.setModel === undefined) {
+                warnings.push("rteam: this pi build cannot change the model from an extension; keeping the session model.");
+                return { status: "failed", warnings };
+            }
+            let applied = false;
+            try {
+                applied = await api.setModel(target);
+            }
+            catch (error) {
+                warnings.push(`rteam: could not switch to ${modelKey(target) ?? target.id}: ${asErrorMessage(error)}; keeping ${modelKey(currentModel) ?? "(unknown)"}.`);
+                return { status: "failed", warnings };
+            }
+            if (!applied) {
+                warnings.push(`rteam: no credentials for ${modelKey(target) ?? target.id}; keeping ${modelKey(currentModel) ?? "(unknown)"}.`);
+                return { status: "failed", warnings };
+            }
+            const appliedKey = modelKey(target);
+            if (appliedKey !== undefined)
+                result.model = appliedKey;
+        }
+    }
+    const wantedThinking = behavior.thinking;
+    if (wantedThinking !== undefined) {
+        const currentLevel = api.getThinkingLevel?.();
+        if (currentLevel === wantedThinking) {
+            // Already there (pi clamps to model capabilities); no write needed.
+        }
+        else if (api.setThinkingLevel === undefined) {
+            warnings.push("rteam: this pi build cannot change the thinking level from an extension.");
+        }
+        else {
+            try {
+                api.setThinkingLevel(wantedThinking);
+                result.thinking = wantedThinking;
+            }
+            catch (error) {
+                warnings.push(`rteam: could not set thinking level "${wantedThinking}": ${asErrorMessage(error)}.`);
+            }
+        }
+    }
+    if (warnings.length > 0)
+        return { ...result, status: "failed" };
+    return {
+        ...result,
+        status: result.model !== undefined || result.thinking !== undefined ? "applied" : "skipped",
+    };
+}
+/**
+ * Read the employee settings.json defensively and apply configured behaviour.
+ * Exported for tests; the extension wires it to `session_start`.
+ */
+export async function applyConfiguredBehaviorFromDisk(options) {
+    const { identity, registry, currentModel, api, notify } = options;
+    const skipped = { status: "skipped", warnings: [] };
+    if (!behaviorApplyEnabled(options.env))
+        return skipped;
+    let settings = {};
+    try {
+        const raw = readJsonIfExists(employeeSettingsPath(identity));
+        if (!isPlainObject(raw)) {
+            if (raw !== undefined) {
+                const warning = `rteam: ${employeeSettingsPath(identity)} is not a JSON object; keeping the session model/thinking.`;
+                notify(warning, "warning");
+                return { status: "failed", warnings: [warning] };
+            }
+            return skipped;
+        }
+        settings = raw;
+    }
+    catch (error) {
+        const warning = `rteam: could not read ${employeeSettingsPath(identity)}: ${asErrorMessage(error)}`;
+        notify(warning, "warning");
+        return { status: "failed", warnings: [warning] };
+    }
+    const result = await applyConfiguredBehavior({ settings, registry, currentModel, api });
+    for (const warning of result.warnings)
+        notify(warning, "warning");
+    return result;
 }
 function requestPath(identity) {
     return compactRequestPath(identity.employeeDir);
@@ -573,6 +729,23 @@ export function createRteamAgentExtension(identity, options = {}) {
     }
     return (pi) => {
         api = pi;
+        // Phase 4: the employee's configured model/thinking is authoritative. This is
+        // the single place that applies it (no --model/--thinking CLI flags anywhere).
+        pi.on("session_start", async (_event, ctx) => {
+            await applyConfiguredBehaviorFromDisk({
+                identity,
+                registry: ctx?.modelRegistry,
+                currentModel: ctx?.model,
+                api: pi,
+                notify: (message, type) => {
+                    const ui = ctx?.ui;
+                    if (ui && typeof ui.notify === "function")
+                        ui.notify(message, type);
+                    else if (type === "warning" || type === "error")
+                        process.stderr.write(`${message}\n`);
+                },
+            });
+        });
         pi.on("tool_call", async (event, ctx) => {
             return checkProtectedToolCall(event.toolName, event.input, {
                 workspaceRoot: identity.workspaceRoot,

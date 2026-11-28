@@ -338,3 +338,32 @@ test("ordinary fire keeps the overlay so resume still works", async () => {
     workspace.cleanup();
   }
 });
+
+test("chat enables behaviour application and never passes --model/--thinking", async () => {
+  const workspace = makeWorkspace("rteam-chat-behavior-");
+  const previous = process.env.RTEAM_APPLY_BEHAVIOR;
+  try {
+    recruitTestEmployee(workspace, "alice", { model: { provider: "p", modelId: "m" }, thinking: "high" });
+    const log = join(workspace.root, "chat-behavior.log");
+
+    // A stale value in the parent env must not leak into the authoritative TUI run.
+    process.env.RTEAM_APPLY_BEHAVIOR = "0";
+    const result = await chatEmployee(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: { FAKE_PI_LOG: log },
+      globalAgentDir: workspace.globalAgentDir,
+    });
+    assert.equal(result.exitCode, 0);
+
+    const starts = tuiStarts(log);
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0]?.applyBehavior, "1");
+    const args = (starts[0]?.args ?? []) as string[];
+    assert.equal(args.includes("--model"), false);
+    assert.equal(args.includes("--thinking"), false);
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_APPLY_BEHAVIOR;
+    else process.env.RTEAM_APPLY_BEHAVIOR = previous;
+    workspace.cleanup();
+  }
+});

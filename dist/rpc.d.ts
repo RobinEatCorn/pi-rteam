@@ -119,6 +119,13 @@ export interface RpcProcessOptions {
     /** Command plus optional leading args. Defaults to RTEAM_PI_BIN or "pi". */
     piCommand?: readonly string[];
     env?: NodeJS.ProcessEnv;
+    /**
+     * Whether the rteam-agent extension may apply the employee model/thinking.
+     * `false` injects `RTEAM_APPLY_BEHAVIOR=0` so read-only runs (status) never
+     * write `model_change` / `thinking_level_change` into the session.
+     * Defaults to true.
+     */
+    applyBehavior?: boolean;
     commandTimeoutMs?: number;
     onStderr?: (chunk: string) => void;
     onEvent?: (event: RpcEventRecord) => void;

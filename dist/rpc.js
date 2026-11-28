@@ -121,6 +121,8 @@ export class RpcProcess {
             RTEAM_COMPANY_DIR: this.companyDir,
             RTEAM_WORKSPACE: this.workspaceRoot,
             RTEAM_HANDOFF_PATH: join(this.employeeDir, "sessions", "handoff.json"),
+            // Always explicit: never inherit a stale value from the parent process.
+            RTEAM_APPLY_BEHAVIOR: options.applyBehavior === false ? "0" : "1",
         };
         try {
             this.child = spawn(command, args, {
@@ -464,6 +466,11 @@ export class RpcProcess {
         if (typeof request.id !== "string" || typeof request.method !== "string")
             return;
         this.uiRequestsSeen.push(request);
+        // `notify` is fire-and-forget; surface it as a warning so headless callers
+        // (delegate/consult/compact/status) are not blind to extension warnings.
+        if (request.method === "notify" && typeof request.message === "string" && request.message.trim().length > 0) {
+            this.uiWarningsSeen.push(request.message);
+        }
         try {
             this.onUiRequest?.(request);
         }

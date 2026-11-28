@@ -23,6 +23,7 @@ import {
   type RpcUsage,
 } from "./rpc.js";
 import { computeToolAllowlist } from "./tools.js";
+import { readConfiguredBehavior } from "./thinking.js";
 
 export interface TaskRunnerOptions {
   piCommand?: readonly string[];
@@ -151,13 +152,21 @@ function rpcOptions(
   tools: string[],
   options: TaskRunnerOptions,
   ensureExtension = true,
+  applyBehavior = true,
 ) {
   if (ensureExtension) {
     const extension = ensureRteamAgentExtension(
       agentExtensionIdentity(employee.workspaceRoot, employee.metadata.name),
     );
     if (extension.skippedCustom) {
-      process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
+      const behavior = readConfiguredBehavior(employee.settings);
+      const detail =
+        behavior.model === undefined && behavior.thinking === undefined
+          ? ""
+          : `; configured model/thinking (${behavior.model ?? "-"} / ${behavior.thinking ?? "-"}) will not be applied automatically. Restore the generated extension or clear the override`;
+      process.stderr.write(
+        `rteam: warning: custom extension left untouched at ${extension.path}${detail}\n`,
+      );
     }
   }
   return {
@@ -167,6 +176,7 @@ function rpcOptions(
     employeeDir: employee.employeeDir,
     sessionFile: employee.currentGenerationPath,
     tools,
+    applyBehavior,
     ...(options.piCommand === undefined ? {} : { piCommand: options.piCommand }),
     ...(options.env === undefined ? {} : { env: options.env }),
   } as const;
@@ -777,7 +787,7 @@ export async function getEmployeeStatus(
   let error: string | undefined;
   try {
     const tools = allowlistFor(employee);
-    rpc = new RpcProcess(rpcOptions(employee, tools, options, false));
+    rpc = new RpcProcess(rpcOptions(employee, tools, options, false, false));
     const [stateResult, statsResult] = await Promise.all([
       rpc.getState(),
       rpc.getSessionStats(),

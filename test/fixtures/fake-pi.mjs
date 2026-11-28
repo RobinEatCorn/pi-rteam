@@ -111,6 +111,7 @@ log({
   agentDir,
   envAgentDir: process.env.PI_CODING_AGENT_DIR,
   rteamHandoff: process.env.RTEAM_HANDOFF_PATH,
+  applyBehavior: process.env.RTEAM_APPLY_BEHAVIOR,
   handoff: handoffPath(),
 });
 process.on("exit", () => log({ event: "process-exit", mode, session }));
@@ -178,6 +179,15 @@ if (mode !== "rpc") {
     if (promptMode === "abort") {
       running = true;
       return;
+    }
+    if (promptMode === "notify") {
+      send({
+        type: "extension_ui_request",
+        id: `notify-${++seq}`,
+        method: "notify",
+        message: "fake extension warning",
+        notifyType: "warning",
+      });
     }
     if (promptMode === "ui") {
       const id = `ui-${++seq}`;

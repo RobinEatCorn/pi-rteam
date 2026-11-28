@@ -10,6 +10,7 @@ import { getLockStatus, createEmployeeLock } from "./lock.js";
 import { buildAndCommitGeneration } from "./generation-builder.js";
 import { RpcProcess, } from "./rpc.js";
 import { computeToolAllowlist } from "./tools.js";
+import { readConfiguredBehavior } from "./thinking.js";
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 const DEFAULT_MAX_GENERATION_RESTARTS = 8;
 function assertActive(employee) {
@@ -31,11 +32,15 @@ function allowlistFor(employee) {
     }
     return allowlist.tools;
 }
-function rpcOptions(employee, tools, options, ensureExtension = true) {
+function rpcOptions(employee, tools, options, ensureExtension = true, applyBehavior = true) {
     if (ensureExtension) {
         const extension = ensureRteamAgentExtension(agentExtensionIdentity(employee.workspaceRoot, employee.metadata.name));
         if (extension.skippedCustom) {
-            process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
+            const behavior = readConfiguredBehavior(employee.settings);
+            const detail = behavior.model === undefined && behavior.thinking === undefined
+                ? ""
+                : `; configured model/thinking (${behavior.model ?? "-"} / ${behavior.thinking ?? "-"}) will not be applied automatically. Restore the generated extension or clear the override`;
+            process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}${detail}\n`);
         }
     }
     return {
@@ -45,6 +50,7 @@ function rpcOptions(employee, tools, options, ensureExtension = true) {
         employeeDir: employee.employeeDir,
         sessionFile: employee.currentGenerationPath,
         tools,
+        applyBehavior,
         ...(options.piCommand === undefined ? {} : { piCommand: options.piCommand }),
         ...(options.env === undefined ? {} : { env: options.env }),
     };
@@ -574,7 +580,7 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
     let error;
     try {
         const tools = allowlistFor(employee);
-        rpc = new RpcProcess(rpcOptions(employee, tools, options, false));
+        rpc = new RpcProcess(rpcOptions(employee, tools, options, false, false));
         const [stateResult, statsResult] = await Promise.all([
             rpc.getState(),
             rpc.getSessionStats(),

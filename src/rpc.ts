@@ -150,6 +150,13 @@ export interface RpcProcessOptions {
   /** Command plus optional leading args. Defaults to RTEAM_PI_BIN or "pi". */
   piCommand?: readonly string[];
   env?: NodeJS.ProcessEnv;
+  /**
+   * Whether the rteam-agent extension may apply the employee model/thinking.
+   * `false` injects `RTEAM_APPLY_BEHAVIOR=0` so read-only runs (status) never
+   * write `model_change` / `thinking_level_change` into the session.
+   * Defaults to true.
+   */
+  applyBehavior?: boolean;
   commandTimeoutMs?: number;
   onStderr?: (chunk: string) => void;
   onEvent?: (event: RpcEventRecord) => void;
@@ -278,6 +285,8 @@ export class RpcProcess {
       RTEAM_COMPANY_DIR: this.companyDir,
       RTEAM_WORKSPACE: this.workspaceRoot,
       RTEAM_HANDOFF_PATH: join(this.employeeDir, "sessions", "handoff.json"),
+      // Always explicit: never inherit a stale value from the parent process.
+      RTEAM_APPLY_BEHAVIOR: options.applyBehavior === false ? "0" : "1",
     };
 
     try {
@@ -661,6 +670,11 @@ export class RpcProcess {
   private handleUiRequest(request: RpcUiRequest): void {
     if (typeof request.id !== "string" || typeof request.method !== "string") return;
     this.uiRequestsSeen.push(request);
+    // `notify` is fire-and-forget; surface it as a warning so headless callers
+    // (delegate/consult/compact/status) are not blind to extension warnings.
+    if (request.method === "notify" && typeof request.message === "string" && request.message.trim().length > 0) {
+      this.uiWarningsSeen.push(request.message);
+    }
     try {
       this.onUiRequest?.(request);
     } catch (error) {

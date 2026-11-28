@@ -9,6 +9,7 @@ import { removeCompactRequest } from "./compact-request.js";
 import { createEmployeeLock } from "./lock.js";
 import { buildGenerationFromCompaction, commitGeneration, } from "./generation-builder.js";
 import { handoffPath, readHandoff, removeHandoff } from "./handoff.js";
+import { readConfiguredBehavior } from "./thinking.js";
 import { computeToolAllowlist } from "./tools.js";
 import { PRESENTATION_RESOURCE_MODE, buildPresentationOverlay, loadGlobalPresentation, resolvePresentationSource, } from "./chat-presentation.js";
 function allowlistFor(employee) {
@@ -134,6 +135,9 @@ function runTui(employee, tools, options, presentation, initialPrompt) {
         RTEAM_COMPANY_DIR: employee.companyDir,
         RTEAM_WORKSPACE: employee.workspaceRoot,
         RTEAM_HANDOFF_PATH: handoffPath(employee.employeeDir),
+        // The chat TUI is an authoritative run: let the rteam-agent extension apply
+        // the employee model/thinking. Never rely on an inherited value.
+        RTEAM_APPLY_BEHAVIOR: "1",
     };
     return new Promise((resolvePromise, rejectPromise) => {
         let interruptedBy = null;
@@ -221,7 +225,11 @@ export async function chatEmployee(workspaceRoot, targetName, options = {}) {
         }
         const extension = ensureRteamAgentExtension(agentExtensionIdentity(workspaceRoot, targetName));
         if (extension.skippedCustom) {
-            process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}\n`);
+            const behavior = readConfiguredBehavior(first.settings);
+            const detail = behavior.model === undefined && behavior.thinking === undefined
+                ? ""
+                : `; configured model/thinking (${behavior.model ?? "-"} / ${behavior.thinking ?? "-"}) will not be applied automatically. Restore the generated extension or clear the override`;
+            process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}${detail}\n`);
         }
         const presentation = resolveChatPresentation(first, options);
         for (;;) {

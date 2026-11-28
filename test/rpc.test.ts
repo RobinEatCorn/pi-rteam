@@ -132,3 +132,18 @@ test("a missing pi command surfaces as an RPC failure", async () => {
   }
   assert.equal(existsSync(join(workspace.root, "does-not-exist")), false);
 });
+
+test("extension notify messages surface as uiWarnings for headless callers", async () => {
+  const workspace = makeWorkspace();
+  const { rpc } = rpcFor(workspace, { FAKE_PI_PROMPT_MODE: "notify" });
+  try {
+    await rpc.promptAndSettle("apply behaviour", { timeoutMs: 2_000 });
+    assert.ok(
+      rpc.uiWarnings.some((warning) => warning.includes("fake extension warning")),
+      `expected notify in uiWarnings, got ${JSON.stringify(rpc.uiWarnings)}`,
+    );
+  } finally {
+    await rpc.close();
+    workspace.cleanup();
+  }
+});
