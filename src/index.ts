@@ -18,3 +18,4 @@ export * from "./agent-extension.js";
 export * from "./rpc.js";
 export * from "./runtime.js";
 export * from "./chat.js";
+export * from "./doctor.js";

@@ -27,14 +27,15 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "compile": "tsc -p tsconfig.json && chmod +x dist/cli.js",
     "check-dist": "bash scripts/check-dist.sh",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "acceptance": "bash scripts/acceptance.sh",
-    "release:check": "npm run typecheck && npm run check-dist && npm test && npm run build && npm pack --dry-run",
-    "prepublishOnly": "npm run build && npm test",
-    "pretest": "npm run build"
+    "test:install": "bash scripts/install-smoke.sh",
+    "release:check": "npm run typecheck && npm run check-dist && npm test && npm run compile && npm pack --dry-run",
+    "prepublishOnly": "npm run compile && npm test",
+    "pretest": "npm run compile"
   },
   "engines": {
     "node": ">=20"

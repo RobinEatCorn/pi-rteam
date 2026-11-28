@@ -12,7 +12,7 @@ BUILD="$TMP/build"
 mkdir -p "$BUILD"
 
 if [[ ! -d "$ROOT/dist" ]]; then
-  echo "check-dist: dist/ is missing; run 'npm run build' and commit dist/." >&2
+  echo "check-dist: dist/ is missing; run 'npm run compile' and commit dist/." >&2
   exit 1
 fi
 
@@ -23,12 +23,12 @@ echo "== check-dist: building src/ in a clean temporary directory =="
 (
   cd "$BUILD"
   npm ci --no-audit --no-fund --silent
-  npm run build >/dev/null
+  npm run compile >/dev/null
 )
 
 if ! diff -ru "$ROOT/dist" "$BUILD/dist" >"$TMP/dist.diff"; then
   echo "check-dist: dist/ is out of date with src/." >&2
-  echo "Run 'npm run build' and commit the resulting dist/ files." >&2
+  echo "Run 'npm run compile' and commit the resulting dist/ files." >&2
   echo >&2
   sed -n '1,240p' "$TMP/dist.diff" >&2
   exit 1
@@ -36,7 +36,7 @@ fi
 
 if [[ ! -x "$ROOT/dist/cli.js" ]]; then
   echo "check-dist: dist/cli.js is not executable." >&2
-  echo "Run 'npm run build' (or chmod +x dist/cli.js) and commit the file mode." >&2
+  echo "Run 'npm run compile' (or chmod +x dist/cli.js) and commit the file mode." >&2
   exit 1
 fi
 

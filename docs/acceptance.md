@@ -38,11 +38,12 @@ npm run acceptance
 `npm run acceptance` performs:
 
 1. `npm run typecheck`
-2. `npm test` (80 tests, fake pi, no network)
-3. `npm run build`
+2. `npm test` (88 tests, fake pi, no network)
+3. `npm run compile`
 4. executable check on `dist/cli.js`
 5. a temporary fake-pi company smoke flow:
    - `init`
+   - `doctor`
    - `recruit`
    - `show` and strict allowlist inspection
    - `delegate`
@@ -153,9 +154,10 @@ The generated employee directory can be passed directly to
 | Check | Result | Evidence |
 |---|---|---|
 | `npm run typecheck` | ✅ | final run |
-| `npm test` | ✅ 80/80 | final run |
-| `npm run build` | ✅ | final run |
+| `npm test` | ✅ 88/88 | final run |
+| `npm run compile` | ✅ | final run |
 | `dist/cli.js` is executable | ✅ | acceptance script |
+| `rteam doctor` checks Node, pi, dist, credentials, workspace, locks | ✅ | `test/doctor.test.ts`; acceptance script |
 | `rteam` command can be placed on PATH | ✅ | `npm link` / package `bin` |
 | README covers install, commands, permissions, tools, isolation, compaction, limits | ✅ | this repository |
 | neutral example profile exists | ✅ | `examples/neutral-employee/` |

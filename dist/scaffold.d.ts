@@ -25,7 +25,7 @@ export declare function ensureRteamAgentExtension(identity: AgentExtensionIdenti
     skippedCustom: boolean;
 };
 export declare function agentExtensionIdentity(workspaceRoot: string, name: string): AgentExtensionIdentity;
-export declare function defaultGlobalAgentDir(): string;
+export declare function defaultGlobalAgentDir(env?: NodeJS.ProcessEnv): string;
 export declare function renderAgentsMd(name: string): string;
 export declare function defaultEmployeeSettings(): Record<string, unknown>;
 /** Copy a skill directory into an employee profile through a temp directory + rename. */

@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { findCompanyRoot, initCompany } from "./company.js";
+import { runDoctor as runDoctorChecks } from "./doctor.js";
 import { getEmployeeDetails, getEmployeeHistory, listEmployees } from "./employee.js";
 import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
@@ -684,6 +685,51 @@ async function runStatus(args) {
     }
     return failed ? 1 : 0;
 }
+const DOCTOR_USAGE = `Usage: rteam doctor [--global-agent-dir <dir>] [--json]
+
+Checks:
+  Node.js >= 20
+  pi >= 1.7.0 from PATH or RTEAM_PI_BIN
+  dist/cli.js is present, executable, and has the Node shebang
+  global auth.json/model state, current workspace .rteam, and lock writability
+
+Warnings do not change the exit code; installation errors do.`;
+function printDoctorReport(report) {
+    process.stdout.write(`rteam doctor\ncwd: ${report.cwd}\npackage: ${report.packageRoot}\ncredentials: ${report.globalAgentDir}\n\n`);
+    for (const entry of report.checks) {
+        const marker = entry.status === "ok"
+            ? "ok"
+            : entry.status === "warning"
+                ? "warn"
+                : entry.status === "error"
+                    ? "FAIL"
+                    : "skip";
+        process.stdout.write(`[${marker}] ${entry.label}: ${entry.message}\n`);
+        if (entry.hint !== undefined)
+            process.stdout.write(`       hint: ${entry.hint}\n`);
+    }
+    const { summary } = report;
+    process.stdout.write(`\nResult: ${summary.ok} ok, ${summary.warnings} warning(s), ${summary.errors} error(s), ${summary.skipped} skipped\n`);
+}
+function runDoctorCommand(args) {
+    const parsed = parseCommand(args, { "global-agent-dir": { type: "string" } }, DOCTOR_USAGE);
+    if (parsed.values.help) {
+        process.stdout.write(`${DOCTOR_USAGE}\n`);
+        return 0;
+    }
+    assertNoExtraPositionals(parsed.positionals, 0, DOCTOR_USAGE);
+    const globalAgentDir = getString(parsed.values, "global-agent-dir");
+    const report = runDoctorChecks({
+        ...(globalAgentDir === undefined ? {} : { globalAgentDir: resolve(globalAgentDir) }),
+    });
+    if (parsed.values.json) {
+        printJson(report);
+    }
+    else {
+        printDoctorReport(report);
+    }
+    return report.ok ? 0 : 1;
+}
 const HELP = `rteam ${VERSION}
 
 Usage: rteam <command> [options]
@@ -701,6 +747,7 @@ Commands:
   compact <name>               Compact and create a new generation
   chat <name>                  Open the employee TUI
   status [name]                Show busy state and context usage
+  doctor                       Check Node, pi, dist, credentials, workspace, and locks
 
 Run "rteam <command> --help" for command options.`;
 export async function main(argv = process.argv.slice(2)) {
@@ -739,6 +786,8 @@ export async function main(argv = process.argv.slice(2)) {
                 return await runChat(args);
             case "status":
                 return await runStatus(args);
+            case "doctor":
+                return runDoctorCommand(args);
             default:
                 usageError(`Unknown command "${command}"`, HELP);
         }

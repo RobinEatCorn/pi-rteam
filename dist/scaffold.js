@@ -63,8 +63,8 @@ export function agentExtensionIdentity(workspaceRoot, name) {
         employeeDir: paths.employeeDir,
     };
 }
-export function defaultGlobalAgentDir() {
-    const override = process.env.RTEAM_GLOBAL_AGENT_DIR;
+export function defaultGlobalAgentDir(env = process.env) {
+    const override = env.RTEAM_GLOBAL_AGENT_DIR;
     return override && override.length > 0 ? resolve(override) : join(homedir(), ".pi", "agent");
 }
 export function renderAgentsMd(name) {

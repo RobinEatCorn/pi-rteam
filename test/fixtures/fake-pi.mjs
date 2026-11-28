@@ -3,6 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 
 const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write(`${process.env.FAKE_PI_VERSION ?? "1.7.0"}\n`);
+  process.exit(0);
+}
 function arg(name) {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;

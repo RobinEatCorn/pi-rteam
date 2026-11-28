@@ -28,25 +28,71 @@ rteam invokes the `pi` executable. To use a different executable, set
 
 ## Install
 
+`rteam` is a CLI. Install it with npm or from a release tarball. `pi install`
+installs pi resources (extensions, skills, prompts, themes), not npm `bin`
+entries, so it does **not** install the `rteam` command.
+
+### npm package (recommended after publication)
+
+```bash
+npm install -g rteam
+rteam --version
+rteam doctor
+```
+
+### GitHub
+
+```bash
+npm install -g git+https://github.com/RobinEatCorn/pi-rteam.git
+rteam --version
+rteam doctor
+```
+
+Git installs use the committed `dist/`; no local build is required. A release
+tarball is more stable and does not depend on npm's Git handling.
+
+### Release tarball
+
+```bash
+npm install -g ./rteam-0.1.0.tgz
+rteam --version
+rteam doctor
+```
+
+### Development checkout
+
 ```bash
 git clone <this-repository>
 cd rteam
 npm install
-npm run build
+npm run compile
 npm link                 # exposes the rteam command on PATH
-rteam --help
+rteam doctor
 ```
 
-`npm run build` compiles `src/` to `dist/` and makes `dist/cli.js` executable.
-`npm link` is the recommended development install. A global install also works:
-
-```bash
-npm install -g .
-rteam --help
-```
-
+`npm run compile` compiles `src/` to `dist/` and makes `dist/cli.js` executable.
 If you do not want to link globally, use `node /absolute/path/to/rteam/dist/cli.js`
 in every example below.
+
+### Why not `pi install`?
+
+`pi install` installs pi resources, not package `bin` entries, and it does not
+run rteam's build. Use `npm install -g` or the tarball for the CLI. Employee-side
+`rteam-agent` is generated per employee by `rteam recruit`/`rteam update`; it is
+not a global pi extension.
+
+### Verify the installation
+
+```bash
+rteam --version
+rteam doctor
+```
+
+`rteam doctor` checks Node.js >= 20, pi >= 1.7.0 (on `PATH` or via
+`RTEAM_PI_BIN`), `dist/cli.js`, global auth/models, the current `.rteam`
+workspace, and lock directory writability. It exits `1` on installation errors
+and `0` when only warnings remain. `rteam doctor --json` is available for
+scripts.
 
 For a deterministic local check that does not call a model:
 
@@ -54,7 +100,7 @@ For a deterministic local check that does not call a model:
 npm run acceptance
 ```
 
-This builds, runs the test suite, and executes a fake-pi end-to-end smoke test.
+This compiles, runs the test suite, and executes a fake-pi end-to-end smoke test.
 The detailed checklist is in [`docs/acceptance.md`](docs/acceptance.md).
 
 ---
@@ -184,6 +230,7 @@ rteam history <name> [--json]
 rteam recruit <name> [options]
 rteam update <name> [options]
 rteam fire <name> [--purge --yes] [--json]
+rteam doctor [--global-agent-dir <dir>] [--json]
 ```
 
 `init` creates `.rteam/company.json` and `employees/` atomically. It refuses to
@@ -236,6 +283,10 @@ requires both `--purge` and `--yes`:
 rteam fire alice
 rteam fire alice --purge --yes
 ```
+
+`doctor` checks Node.js, pi, the installed `dist/`, global auth/models, the
+current workspace, and lock writability. It is read-only and can be run outside a
+workspace. Errors return exit code 1; warnings do not.
 
 ### Collaboration
 
@@ -717,18 +768,21 @@ contain the design rationale.
 npm install
 npm run typecheck
 npm test
-npm run build
+npm run compile
 npm run acceptance
+npm run test:install
 ```
 
 - Production TypeScript is in `src/`; tests are in `test/`.
 - Build output is `dist/cli.js` and the library modules.
 - `dist/` is committed so a clean Git install is runnable without a build. Never
-  edit `dist/` by hand; run `npm run build` and commit the result with the source
-  change. See [`docs/release.md`](docs/release.md).
+  edit `dist/` by hand; run `npm run compile` and commit the result with the
+  source change. See [`docs/release.md`](docs/release.md).
 - `npm run check-dist` rebuilds in a temporary directory and fails if the
   committed `dist/` has drifted. `npm run release:check` combines typecheck,
-  dist verification, tests, build, and `npm pack --dry-run`.
+  dist verification, tests, compile, and `npm pack --dry-run`.
+- `npm run test:install` packs a tarball and performs both tarball and clean-clone
+  Git install smoke checks, including `rteam doctor`.
 - `npm test` uses `test/fixtures/fake-pi.mjs`; it does not call a model provider.
 - `npm run acceptance` adds deterministic CLI end-to-end checks on top of the
   test suite.

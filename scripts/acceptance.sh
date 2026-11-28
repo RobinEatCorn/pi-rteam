@@ -12,7 +12,7 @@ cd "$ROOT"
 echo "== build and unit/integration tests =="
 npm run typecheck
 npm test
-npm run build
+npm run compile
 test -x "$CLI" || { echo "dist/cli.js is not executable" >&2; exit 1; }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/rteam-acceptance.XXXXXX")"
@@ -35,6 +35,15 @@ run() {
 
 echo "== init and recruit =="
 run init >/dev/null
+run doctor --global-agent-dir "$GLOBAL" --json >"$TMP/doctor.json"
+node -e '
+const x = require(process.argv[1]);
+if (!x.ok) throw new Error("doctor reported installation errors");
+for (const id of ["node", "pi-command", "pi-version", "dist", "workspace", "lock-dir"]) {
+  const check = x.checks.find((entry) => entry.id === id);
+  if (!check || check.status !== "ok") throw new Error(`doctor check ${id} is not ok`);
+}
+' "$TMP/doctor.json"
 run recruit alice --global-agent-dir "$GLOBAL" --model fake/fake-model --tool-deny bash >/dev/null
 run show alice --json >"$TMP/show.json"
 node -e '

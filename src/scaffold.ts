@@ -111,8 +111,8 @@ export function agentExtensionIdentity(workspaceRoot: string, name: string): Age
   };
 }
 
-export function defaultGlobalAgentDir(): string {
-  const override = process.env.RTEAM_GLOBAL_AGENT_DIR;
+export function defaultGlobalAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.RTEAM_GLOBAL_AGENT_DIR;
   return override && override.length > 0 ? resolve(override) : join(homedir(), ".pi", "agent");
 }
 
