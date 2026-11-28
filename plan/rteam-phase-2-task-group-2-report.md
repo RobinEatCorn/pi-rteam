@@ -461,3 +461,13 @@ git clone <repo> "$TMP/rteam"
 npm install -g --prefix "$PREFIX" --install-links=true "git+file://$TMP/rteam"
 "$PREFIX/bin/rteam" --version
 ```
+
+---
+
+## 12. 后续审阅修订（规划 AI）
+
+本报告确认的 `dist/` 提交、`check-dist`、`release:check` 和 tarball 安装结论继续有效；第 6 节的 `--install-links=true` 只保留为历史验证记录，**不作为最终用户安装方式**。
+
+后续实验确认：npm 11.13.0 的 Git 全局安装会对名为 `build` 的脚本（以及 `prepare`、`prepack`、`postinstall` 等）走临时 clone symlink 分支；把 `build` 重命名为 `compile` 后，`npm install -g git+...` 不加任何额外 flag 即可正常安装并运行。
+
+任务组 3 将按 `plan/rteam-phase-2-install.md` 的 2.1 节执行：重命名 `build` → `compile`、更新所有引用、移除用户文档中的 `--install-links=true`，并增加无 flag Git 安装的回归检查。

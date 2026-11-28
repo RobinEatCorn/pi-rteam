@@ -120,6 +120,24 @@ export default createRteamAgentExtension({
 3. 当前 per-employee wrapper 身份模型已经验证；全局扩展会引入重复加载和身份歧义。
 4. npm/tarball 安装路径已经验证可用，是最小改动。
 
+### 2.1 任务组 2 后的修订：不再要求 `--install-links=true`
+
+任务组 2 报告发现 npm 11.13.0 在安装带 `build` 脚本的 Git 包时，会把全局包留成指向 npm 临时 clone 的 symlink，随后临时目录被清理，导致 `rteam` 不可用。报告当时用 `--install-links=true` 绕过。
+
+进一步验证表明：
+
+- npm 11.13.0 的 Git 安装路径会对名为 `build` 的脚本（以及 `prepare`/`prepack`/`postinstall` 等生命周期脚本）走“保留 symlink”的分支；
+- 把 `build` 重命名为 `compile` 后，`npm install -g git+...` **不加任何额外参数**即可正常复制安装并运行 `rteam --version`；
+- tarball 安装不受影响。
+
+因此修订为：
+
+- 任务组 3 将 `build` 脚本重命名为 `compile`，并更新所有引用；
+- 用户安装文档不再出现 `--install-links=true`；
+- Git URL 安装作为支持的安装路径，但 tarball/npm 仍是首选；
+- `docs/release.md`/报告中的 `--install-links=true` 保留为历史验证记录，不再作为用户指令；
+- 增加干净 clone Git 安装（无额外 flag）的回归检查。
+
 ---
 
 ## 3. 微观决策授权范围
@@ -130,7 +148,7 @@ export default createRteamAgentExtension({
 - CI 工具、检查脚本、`rteam doctor` 输出格式。
 - `dist` 一致性检查的实现方式。
 - 安装测试的临时目录、清理和 fake-pi 使用。
-- README 安装矩阵的排版和措辞。
+- 安装矩阵的排版和措辞；脚本重命名后使用 `npm run compile`，不保留 `build` alias。
 - npm 包的发布元数据（keywords、repository、homepage、bugs）。
 
 以下不得自行变更：
@@ -149,6 +167,7 @@ export default createRteamAgentExtension({
 
 - 提交/发布 `dist` 后与源码不一致，或 CI 无法稳定复现；
 - `npm install -g` 在干净环境/目标平台失败；
+- 重命名 `build` 后仍出现 npm Git 安装 symlink 行为，或发现其它必需脚本触发该行为；
 - `pi install` 行为与 pi 1.7.0 文档/实测不一致；
 - 为兼容 `pi install` 而需要改变 per-employee wrapper、权限或身份模型；
 - 任何改动会改变 Phase 1 的运行语义。
@@ -182,7 +201,7 @@ export default createRteamAgentExtension({
     - 额外检查 `dist/cli.js` 的可执行位和 shebang。
   - [x] 添加 `npm run release:check` = typecheck + check-dist + test + build + `npm pack --dry-run`。check-dist 放在 test/build 之前，避免 `pretest`/build 掩盖过期 `dist`。
   - [x] 确保 `dist/cli.js` 有可执行位（`npm run build` 中 `chmod +x`，Git 索引为 `100755`）。
-  - [x] 验证干净 clone 的 `npm install -g git+file://...` 能生成可用的 `rteam`。npm 11.13.0 需要 `--install-links=true`，原因见 `docs/release.md`。
+  - [x] 验证干净 clone 的 `npm install -g git+file://...` 能生成可用的 `rteam`。任务组 2 当时用 `--install-links=true` 绕过 npm 11.13.0 的 symlink 行为；该 workaround 已被 2.1 的 `build` → `compile` 方案取代，不再作为用户安装方式。
   - [x] 不选择 npm publish 作为唯一发布方式；tarball 流程已验证 `npm install -g <tarball>`。
 - **验收结果**：
   - 干净 clone 不手工 build，Git 安装和 tarball 安装的 `rteam --version` 均为 `0.1.0`；
@@ -193,8 +212,13 @@ export default createRteamAgentExtension({
 ### 📦 任务组 3：CLI 安装路径与 `rteam doctor`
 
 - **难度评级**：⭐⭐ [中等]
-- **目标**：给用户一条可靠、可诊断的 CLI 安装路径。
+- **目标**：给用户一条可靠、可诊断的 CLI 安装路径，并且安装时不需要额外 npm flag。
 - **行动项**：
+  - [ ] **重命名 build 脚本（解决 npm 11.13.0 Git 安装 symlink 问题）**：
+    - `package.json` 的 `build` 改为 `compile`；**不要保留同名 `build` alias**，否则仍会触发 npm 行为。
+    - 更新 `release:check`、`pretest`、`prepublishOnly`、`scripts/check-dist.sh`、`scripts/acceptance.sh`、README/docs 中所有 `npm run build` 引用。
+    - 确保没有 `prepare`/`prepack`/`postinstall` 等会触发 Git 安装 symlink 的脚本。
+    - 验证 `npm install -g git+...` 不加 `--install-links=true` 可用。
   - [ ] 新增 `rteam doctor`：
     - Node 版本 >= 20；
     - `pi --version` >= 1.7.0；
@@ -205,13 +229,14 @@ export default createRteamAgentExtension({
     - 锁目录可写。
   - [ ] README 安装矩阵：
     - 推荐：`npm install -g rteam`（发布后）；
-    - GitHub 直装：`npm install -g git+https://github.com/RobinEatCorn/pi-rteam.git`（在 dist 提交后可用）；
+    - GitHub 直装：`npm install -g git+https://github.com/RobinEatCorn/pi-rteam.git`（无需额外 flag；tarball 更稳定）；
     - tarball：`npm install -g ./rteam-0.1.0.tgz`；
-    - 开发：`npm install && npm run build && npm link`；
+    - 开发：`npm install && npm run compile && npm link`；
     - 明确：`pi install` 不是 rteam CLI 的安装方式。
   - [ ] 添加安装 smoke 测试：
     - `npm pack` → 临时 prefix 全局安装 → `rteam --version` → `rteam doctor`；
-    - 干净 clone + `npm install -g git+file://...` → `rteam --version`。
+    - 干净 clone + `npm install -g git+file://...`（不带 `--install-links`）→ `rteam --version`；
+    - 干净 clone + `npm install -g --install-links=true ...` 只作为 npm 回归对照，不作为用户路径。
   - [ ] 处理 `RTEAM_PI_BIN` 在 doctor 中的诊断。
 - **验收**：
   - 新用户按 README 能安装并运行 `rteam doctor`；
@@ -231,7 +256,7 @@ export default createRteamAgentExtension({
 - **行动项**：
   - [ ] 更新 README：安装、升级、卸载、故障排查。
   - [ ] 更新 `docs/acceptance.md`：加入安装验收矩阵。
-  - [ ] 添加 GitHub Actions/CI（至少 typecheck、test、build、check-dist、tarball install）。
+  - [ ] 添加 GitHub Actions/CI（至少 typecheck、test、compile、check-dist、tarball install、无 flag Git install）。
   - [ ] 打 tag `v0.1.0`；生成 GitHub Release；附 tarball。
   - [ ] 如发布 npm：`npm publish --dry-run`、`npm publish`，再验证 `npm install -g rteam@0.1.0`。
   - [ ] 写 `plan/rteam-phase-2-report.md` 记录结果。
@@ -256,5 +281,6 @@ export default createRteamAgentExtension({
 - **D1=A 已定稿**：`rteam` 作为 CLI 通过 npm/tarball 安装；这是主入口，也是当前代码验证过的路径。
 - **不要用 `pi install` 安装 CLI**：它不会安装 `bin`，也不会自动 build；强行做会引入 shim/PATH/Windows/权限问题。
 - **不要在 README 中暗示 `pi install git:...` 可以直接使用 rteam**。应明确写出它的实际行为，并给出 npm/tarball 安装方式。
-- Phase 2 的最小闭环：提交 `dist` → `check-dist` → `rteam doctor` → tarball/git 安装 smoke → 文档与 release。
+- **不要要求用户加 `--install-links=true`**：通过把 `build` 脚本重命名为 `compile` 消除 npm 11.13.0 的 Git 安装 symlink 问题。
+- Phase 2 的最小闭环：重命名 `build` → `compile` → 提交 `dist` → `check-dist` → `rteam doctor` → tarball/无 flag Git 安装 smoke → 文档与 release。
 - 任务组 4（`pi install` 兼容层）已挂起；除非用户以后明确要求，不再讨论。
