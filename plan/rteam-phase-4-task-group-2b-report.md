@@ -2,7 +2,7 @@
 
 > 结论：**TG2B 完成，可进入 TG2C。**
 > 扩展在 `session_start` 读取员工 `settings.json` 的 `defaultProvider/defaultModel/defaultThinkingLevel`，通过 `ctx.modelRegistry` 解析并调用 `pi.setModel()` / `pi.setThinkingLevel()`；同值跳过；模型找不到/无凭据 → warning + 保持当前模型（不退化 custom model、不 crash、不继续套用 thinking）。
-> chat/delegate/consult/compact 注入 `RTEAM_APPLY_BEHAVIOR=1`，`status` 注入 `0`；**全仓库不存在 `--model` / `--thinking` 参数**（`grep` 验证）。
+> chat/delegate/consult/compact 注入 `RTEAM_APPLY_BEHAVIOR=1`，`status` 注入 `0`；**发给 pi 的启动参数中不存在 `--model` / `--thinking`**（`grep` 验证）。
 > 已用真实 pi 1.7.0 端到端验证（含 session 落盘、gate=0 不写、无凭据告警）。
 
 - 对应计划：`plan/rteam-phase-4-model-thinking.md` §1.4.1（TG1 结论）、§4 TG2B
@@ -169,7 +169,7 @@ npx tsx --test test/*.test.ts                         # ✅ 143/143 pass (≈45s
 
 ## 9. 进入 TG2C 的检查点
 
-- [x] 扩展为唯一应用器；`src/` 中不存在 `--model`/`--thinking`
+- [x] 扩展为唯一应用器；`src/` 的 pi 启动参数中不存在 `--model`/`--thinking`
 - [x] env gate 三态明确（chat/task=1、status=0、手跑=应用）
 - [x] 失败安全：找不到 / 无凭据 / 损坏 settings / 缺 API 都不 crash、都不污染 session
 - [x] session 落盘 + resume 一致（真实 pi 1.7.0 验证）

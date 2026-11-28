@@ -299,14 +299,16 @@ rteam doctor [--global-agent-dir <dir>] [--json]
 overwrite an initialized company. Empty `.rteam/` directories can be initialized.
 
 `list` shows active employees by default; `--all` includes inactive employees.
-`show` prints metadata, effective permissions and tools, and credential/resource
-status. `history` inspects every generation file and its compaction count.
+`show` prints metadata, effective permissions and tools, configured
+model/thinking, and credential/resource status. `history` inspects every
+generation file and its compaction count.
 
 `recruit` options:
 
 ```text
 --description <text>
 --model <provider/model>
+--thinking <off|minimal|low|medium|high|xhigh|max>
 --permission <name=true|false>     repeatable
 --tool-allow <name>                repeatable
 --tool-deny <name>                 repeatable
@@ -323,6 +325,8 @@ status. `history` inspects every generation file and its compaction count.
 --description <text>
 --model <provider/model>
 --clear-model
+--thinking <off|minimal|low|medium|high|xhigh|max>
+--clear-thinking
 --permission <name=true|false>     repeatable
 --tool-allow <name>                replaces the allow list
 --tool-deny <name>                 replaces the deny list
@@ -336,7 +340,9 @@ status. `history` inspects every generation file and its compaction count.
 
 `update` never changes the generation pointer and never deletes sessions. It
 prints a cache-invalidation note when a change can invalidate the system prompt,
-tool prefix, or skill prompt.
+tool prefix, or skill prompt. Model/thinking changes also print a note that
+running processes keep the previous value until their next start; see
+[Model and thinking configuration](#model-and-thinking-configuration).
 
 `fire` marks the employee inactive and preserves all sessions. Permanent deletion
 requires both `--purge` and `--yes`:
@@ -436,11 +442,15 @@ employee profile, with no overlay.
 --json
 ```
 
-`status` is read-only: it does not take the employee write lock. It combines the
-lock owner with short-lived RPC `get_state` / `get_session_stats` calls and
-reports busy state, current generation, model, context usage, tokens, cost, and
-recent errors. A failure for one employee does not prevent other statuses from
-being reported.
+`status` is read-only: it does not take the employee write lock and it never
+applies the employee model/thinking configuration. It combines the lock owner
+with short-lived RPC `get_state` / `get_session_stats` calls and reports busy
+state, current generation, the **actual** session model and thinking level,
+context usage, tokens, cost, and recent errors. `--json` additionally reports the
+configured values (`configuredModel`, `configuredThinking`). A failure for one
+employee does not prevent other statuses from being reported. See
+[Model and thinking configuration](#model-and-thinking-configuration) for the
+actual-vs-configured distinction.
 
 ---
 
@@ -521,6 +531,102 @@ rteam update reviewer --tool-deny bash --tool-deny edit --tool-deny write
 
 The exact tools available also depend on the employee's installed extensions.
 Custom extensions are not a security boundary; review them before installing.
+
+---
+
+## Model and thinking configuration
+
+An employee's explicit `settings.defaultProvider` / `settings.defaultModel` /
+`settings.defaultThinkingLevel` is the **authoritative** behaviour configuration.
+`rteam recruit --model/--thinking` and `rteam update --model/--thinking` write it,
+`rteam update --clear-model/--clear-thinking` remove it.
+
+```bash
+rteam recruit reviewer --model deepseek/deepseek-flash --thinking high
+rteam update reviewer --thinking medium      # next start uses medium
+rteam update reviewer --clear-thinking       # remove the override
+```
+
+Valid thinking levels (pi 1.7.0): `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`. rteam validates them itself and rejects invalid values with
+`INVALID_INPUT`; it does not rely on pi's silent warning-and-ignore. The agent
+`rteam` tool accepts the same values via `update`/`recruit` `thinking` and
+`update` `clearThinking`.
+
+### How it is applied
+
+rteam never passes `--model` or `--thinking` to pi. Instead the generated
+`extensions/rteam-agent.ts` does it, in `session_start`, for **every** launch that
+can run a turn: `chat`, `delegate`, `consult`, and `compact`.
+
+- The extension reads the employee `settings.json`, resolves the model with
+  pi's model registry, and calls `pi.setModel()` / `pi.setThinkingLevel()`.
+  When a value differs, these calls append `model_change` /
+  `thinking_level_change` to the session, so an **existing session with history
+  switches to the configured values** too, and `resume`/`status` afterwards see
+  the new values.
+- Values are compared first: when the session already matches the configuration
+  nothing is written. An unchanged configuration therefore does not grow the
+  session on every start.
+- `pi.setThinkingLevel()` is clamped by pi to what the current model supports
+  (e.g. `xhigh` on a model that only maps `low/medium/high` becomes `max`).
+- If the configured model is not in the model catalogue, or no credentials are
+  configured for it, rteam prints a warning and **keeps the current session
+  model**. It never invents a custom/fallback model, and it does not apply the
+  thinking level against the wrong model. A thinking-only configuration applies
+  on its own.
+- `settings.modelThinkingLevels` keeps working. An explicit
+  `defaultThinkingLevel` wins over per-model levels; when it is unset, pi's
+  per-model behaviour is untouched.
+
+### Existing sessions and in-chat changes
+
+Because the extension runs on every start, model/thinking changes apply to
+sessions that already have history — this is the point of the feature, and it is
+why the session gains one `model_change` (+ `thinking_level_change`) entry the
+first time a new configuration is used.
+
+`/model` and `/thinking` inside a chat TUI still work, but they are per-process:
+they affect the current session only, and the next `rteam chat` re-applies the
+employee configuration. Chat-side changes are not written back to the employee
+`settings.json` or to the operator's global configuration.
+
+`--no-user-settings` is unrelated to this: it only disables the Phase 3
+display-inheritance overlay. Model/thinking behaviour is always the employee's.
+
+### `status` vs `show`
+
+- `status` shows the **actual** session values (`model`, `thinking`) and is
+  read-only. It runs pi with `RTEAM_APPLY_BEHAVIOR=0`, an internal switch that
+  makes the extension skip applying anything, so status itself never adds
+  `model_change`/`thinking_level_change` entries and never passes behaviour
+  flags. pi may still backfill a missing `thinking_level_change` for an old
+  session (pre-existing pi behaviour, unrelated to rteam). `status --json` also
+  reports the configured values (`configuredModel`, `configuredThinking`,
+  omitted when unset).
+- `show` shows the **configured** values (`Configured model`,
+  `Configured thinking`; `configured` in `--json`).
+
+After `rteam update --model X`, `show` reports `X` immediately while `status`
+keeps reporting the previous session value until the next chat/RPC start applies
+it. That lag is intentional: `status` must not mutate the session.
+
+### Clearing overrides
+
+`--clear-model` / `--clear-thinking` delete the employee override. The extension
+then stops applying that field, but **existing sessions are not rewritten** — they
+keep the values recorded in them, and a new session starts from pi's defaults.
+`--setting defaultThinkingLevel=<level>` is also validated; `--setting
+defaultThinkingLevel=null` keeps the key with an explicit `null` (pi treats it as
+unset), which differs from `--clear-thinking`, which deletes the key.
+
+### Custom `rteam-agent.ts`
+
+If an employee ships its own `extensions/rteam-agent.ts`, rteam leaves it
+untouched (`skippedCustom`) and warns. Behaviour application then depends on that
+custom extension: rteam's configured model/thinking is **not** applied
+automatically. Restore the generated extension (`rteam update <name>` rewrites it
+when the file is not custom, or delete the custom file) or clear the overrides.
 
 ---
 
@@ -804,6 +910,12 @@ The extension registers one `rteam` tool:
 | `compact` other | `compactOthers` | Compact another employee with its lock |
 | `recruit`, `update`, `fire` | `manage` | Administrative operations |
 
+`recruit` accepts `model` and `thinking`; `update` accepts `model`, `thinking`,
+and `clearThinking` (deletes `settings.defaultThinkingLevel`). Passing `thinking`
+and `clearThinking` together is an error. These parameters write the same
+employee settings as the CLI; they are applied by the extension on the next
+start, not by the running process.
+
 The tool enforces permissions from the wrapper identity, not from tool arguments.
 Errors are returned as tool results with an `isError` flag and a structured error
 code, so the model can report or adjust instead of crashing the process.
@@ -835,8 +947,7 @@ None of the examples imply a fixed job title or hierarchy.
 
 ## Acceptance and residual verification
 
-The Phase 1 acceptance checklist is
-[`docs/acceptance.md`](docs/acceptance.md). It covers:
+The acceptance checklist is [`docs/acceptance.md`](docs/acceptance.md). It covers:
 
 - init, recruit, list/show/history, update, fire;
 - delegate, consult, compact, chat, status;
@@ -846,7 +957,10 @@ The Phase 1 acceptance checklist is
 - FIFO serialization for concurrent delegate/chat;
 - consult snapshot isolation;
 - strict tool allowlist behavior;
-- build, test, and PATH/executable checks.
+- build, test, and PATH/executable checks;
+- Phase 3 chat presentation inheritance;
+- Phase 4 employee model/thinking configuration (see §9 of the checklist and
+  [`plan/rteam-phase-4-report.md`](plan/rteam-phase-4-report.md)).
 
 The deterministic command is:
 
@@ -924,6 +1038,29 @@ contain the design rationale.
   changes made in a chat TUI live in the overlay (and the session) and are
   regenerated from the operator/employee settings on the next chat. Only
   `--no-user-settings` writes the employee `settings.json`.
+- **Model/thinking changes are recorded in the session by design.** The
+  `rteam-agent` extension calls `pi.setModel()`/`pi.setThinkingLevel()` on every
+  start, so the first start after a configuration change appends one
+  `model_change` (and `thinking_level_change`) entry. This is what makes an
+  existing session honour the employee configuration and keeps `resume`/`status`
+  consistent. Unchanged configurations write nothing.
+- **`status` shows the actual session values, not the configured ones.** Right
+  after `rteam update --model/--thinking`, `status` still reports the old session
+  value until the next chat/RPC start applies it; use `show` (or
+  `status --json`'s `configuredModel`/`configuredThinking`) for the configured
+  values. `status` runs pi with `RTEAM_APPLY_BEHAVIOR=0` so it never writes.
+- **`status` gained a `THINKING` column.** The text table is now
+  `NAME ACTIVE BUSY GEN MODEL THINKING CONTEXT ACTIVITY`; scripts that parse the
+  human table need one more column. `--json` only gained fields.
+- **`--clear-model`/`--clear-thinking` do not reset existing sessions.** They
+  delete the employee override; sessions keep the values already recorded in
+  them, and only a new session starts from pi's defaults.
+- **Custom `rteam-agent.ts` disables behaviour application.** rteam leaves a
+  custom extension in place and warns; the configured model/thinking is then not
+  applied automatically. Restore the generated extension or clear the overrides.
+- **Unknown models / missing credentials keep the current model.** rteam warns
+  instead of switching, so a typo does not silently degrade a session to a
+  custom model. The run continues on the session's current model.
 - **The resume hint is not an rteam launch.** pi prints only `--agent-dir`,
   `--session-dir`, and `--session`; it omits rteam's `--tools` allowlist and
   `RTEAM_*` variables. Resuming restores the session, not the rteam tool policy.

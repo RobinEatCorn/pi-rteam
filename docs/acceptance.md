@@ -483,3 +483,118 @@ Every item below is **pending operator verification**; none is claimed as passed
   Contents are identical; behavior is unaffected.
 - Stable overlays must be kept for old resume commands; `rteam fire --purge`
   deletes them by design.
+
+## 9. Phase 4 model/thinking acceptance
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2 (`6.18.58.1-microsoft-standard-WSL2`), Node.js 24.16.0,
+> npm 11.13.0, pi 1.7.0 (`@earendil-works/pi-coding-agent`, installed build).
+> Design: `plan/rteam-phase-4-model-thinking.md` (§1.4 semantics, §1.4.1 TG1
+> conclusions). Evidence: `plan/rteam-phase-4-task-group-1-report.md` (real pi
+> probe), `-2a`, `-2b`, `-2c` reports, summary in
+> `plan/rteam-phase-4-report.md`.
+
+Scope: an employee's explicit `settings.defaultProvider` / `defaultModel` /
+`defaultThinkingLevel` is authoritative for `chat`, `delegate`, `consult`, and
+`compact` (including sessions that already contain history). `status` stays
+read-only. rteam never passes `--model`/`--thinking`; the generated
+`extensions/rteam-agent.ts` applies the configuration in `session_start` via
+`pi.setModel()` / `pi.setThinkingLevel()`.
+
+### 9.1 Automated checks (run in this workspace)
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run release:check
+npm run acceptance
+```
+
+| Command | Result | What it covers |
+|---|---|---|
+| `npm run typecheck` | ✅ | `tsc --noEmit` for `src/**` |
+| `npx tsx --test test/*.test.ts` | ✅ 145/145 | full unit/integration suite (134 pre-Phase-4 + 11 for thinking config, behaviour application, `RTEAM_APPLY_BEHAVIOR` gate, status/configured fields) |
+| `npm run compile` | ✅ | `dist/**` regenerated from `src/**` (tracked artifact) |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run release:check` | ✅ | typecheck, check-dist, `npm test` (145), compile, `npm pack --dry-run` (129 files) |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end: init/recruit, delegate, consult, status, manual compact, automatic compaction, RPC `compact_self`, chat handoff restart, permissions/tools |
+
+Covered by the automated suite (Phase 4 specific):
+
+- thinking validation: all seven levels accepted, `"banana"`/`"HIGH"`/non-strings
+  rejected with `INVALID_INPUT`, whitespace trimmed, `--setting
+  defaultThinkingLevel` validated (`null` allowed), `readConfiguredBehavior`
+  ignoring invalid/empty settings values;
+- `recruit --thinking` / `update --thinking` / `update --clear-thinking` write,
+  replace, clear, and are idempotent (same value reports no change);
+  `--clear-model` + `--thinking` combine without interfering;
+  `--thinking` + `--clear-thinking` is a usage error (exit 2);
+  invalid values never reach `settings.json`;
+- `show` reports configured model/thinking (text + `--json.configured`);
+- `status` reports actual `thinking` and `configuredModel`/`configuredThinking`,
+  `--json` keeps the existing `model` semantics, and the text table has a
+  `THINKING` column between `MODEL` and `CONTEXT`;
+- agent tool schema/parameters: `thinking` (recruit/update), `clearThinking`
+  (update only), conflict detection, `INVALID_INPUT` for invalid levels;
+- extension behaviour: `session_start` applies model+thinking, skips identical
+  values, does nothing when `RTEAM_APPLY_BEHAVIOR=0`, warns and keeps the current
+  model when the model is missing or credentials are absent (and does not apply
+  thinking in that case), applies thinking-only configuration, survives a
+  corrupted `settings.json`;
+- env gate: `chat` (TUI) and `delegate` run with `RTEAM_APPLY_BEHAVIOR=1` even
+  when the parent process sets `0`; `status` runs with `0`; no launch passes
+  `--model` or `--thinking`;
+- RPC: extension `notify` messages are surfaced through `uiWarnings`
+  (`rteam: ui: ...`), so headless callers see behaviour warnings;
+- `--no-user-settings` and the Phase 3 overlay are unchanged (pre-existing
+  Phase 3 tests still pass).
+
+Real-pi evidence (recorded in `plan/rteam-phase-4-task-group-1-report.md` and
+`-2b-report.md`, not part of CI): with a session copy whose branch ends in
+`deepseek-flash`/`high` and employee settings `deepseek-v4-pro`/`low`,
+`RTEAM_APPLY_BEHAVIOR=1` produced `model_change`+`thinking_level_change` and the
+next extension-free start stayed at `v4-pro`/`low`; `RTEAM_APPLY_BEHAVIOR=0`
+started `flash`/`high` and left the file hash unchanged; an unauthenticated
+`anthropic/claude-sonnet-4-5` produced a `no credentials ... keeping ...`
+warning and left the session untouched.
+
+### 9.2 Manual acceptance matrix (requires a real terminal / real model)
+
+The agent did not start an interactive TUI and did not issue real model prompts
+outside the TG1/TG2B read-only `get_state` probes. Every item below is
+**pending operator verification**; none is claimed as passed.
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | Existing-history employee uses the new model/thinking after `rteam update` | ⏳ pending | Pick an employee with chat history; `rteam update alice --model <X> --thinking <Y>`; `rteam chat alice`; confirm the TUI shows X/Y and the session gained one `model_change` (+ `thinking_level_change`) |
+| 2 | `status` shows actual, `show` shows configured, `status --json` has both | ⏳ pending | `rteam show alice` (Configured model/thinking), `rteam status alice` (MODEL/THINKING columns), `rteam status alice --json` (`thinking`, `configuredModel`, `configuredThinking`) |
+| 3 | In-chat `/model` / `/thinking` do not survive a restart | ⏳ pending | Change model/thinking inside chat, exit, `rteam chat alice` again; the employee configuration must win |
+| 4 | `delegate` / `consult` / `compact` use the same configuration | ⏳ pending | After updating settings, run `rteam delegate alice --task ...`, `rteam consult alice --question ...`, `rteam compact alice`; confirm each session's latest `model_change`/`thinking_level_change` matches |
+| 5 | `status` is read-only (no behaviour flags, no session writes) | ⏳ pending | Hash `.rteam/employees/alice/sessions/gen-0001.jsonl`; run `rteam status alice` twice; hash again; compare `pi` args (no `--model`/`--thinking`) |
+| 6 | `--clear-model` / `--clear-thinking` stop forcing values | ⏳ pending | `rteam update alice --clear-thinking`; start chat; the session keeps its recorded level, a brand-new session uses pi's default; `status`/`show` agree |
+| 7 | Custom `extensions/rteam-agent.ts` produces a warning | ⏳ pending | Replace the generated wrapper with a custom file; run `rteam chat`/`delegate`; expect `rteam: warning: custom extension left untouched ... configured model/thinking ... will not be applied automatically` |
+| 8 | Missing model / missing credentials warn and keep the current model | ⏳ pending | `rteam update alice --model nope/nope-model`, then chat/delegate; expect a warning and the previous model still in use; repeat with a provider that has no credentials in `auth.json` |
+| 9 | `modelThinkingLevels` still works when `defaultThinkingLevel` is unset | ⏳ pending | Set only `modelThinkingLevels` for the model; start chat; pi's per-model level applies and rteam does not override it |
+
+### 9.3 Design notes and acceptance boundaries
+
+- **The extension writing the session is intended behavior, not a bug.** Applying
+  a new configuration appends `model_change` (and `thinking_level_change`) to the
+  session so that the change is real for that session, survives `resume`, and is
+  visible to `status`. This replaces the discarded `--model`/`--thinking` flags
+  approach, which changed only the running process and left `resume`/`status` on
+  the old values (see `plan/rteam-phase-4-task-group-1-report.md`).
+- **`status` is read-only by construction.** It launches pi with
+  `RTEAM_APPLY_BEHAVIOR=0`, which makes the extension return before reading
+  settings, and it never passes behaviour flags. pi may still backfill a
+  `thinking_level_change` entry for a session that has none (pre-existing pi
+  behaviour, unrelated to rteam).
+- **`status` vs `show` lag is intentional.** `status` reports the session's
+  actual values; after `rteam update` they only change on the next start.
+- **rteam does not pass `--model`/`--thinking` to pi.** Mixing those pi flags with the extension
+  breaks persistence (flags set the effective value first, so the extension skips
+  the write); see the TG1 report.
+- Real TUI rendering, real-model prompting, and Windows-specific behavior remain
+  operator checks, exactly as in §8.
