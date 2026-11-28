@@ -4,6 +4,7 @@
 > 计划文件：`plan/rteam-phase-1.md`
 > 探查报告：`plan/rteam-phase-1-probe-report.md`（任务组 1 已完成并确认）
 > 实施报告（任务组 2/3）：`plan/rteam-phase-1-task-groups-2-3-report.md`
+> 实施报告（任务组 4）：`plan/rteam-phase-1-task-group-4-report.md`
 > 当前阶段：任务组 4 已完成；任务组 5 尚未开始。任务组 1 的部分残余验证项仍待任务组 5 复验。
 
 ---
