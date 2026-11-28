@@ -5,10 +5,19 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { findCompanyRoot, initCompany } from "./company.js";
 import { getEmployeeDetails, getEmployeeHistory, listEmployees } from "./employee.js";
-import { asErrorMessage, isRteamError } from "./errors.js";
+import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
 import { parsePermissionAssignment } from "./permissions.js";
 import { recruitEmployee } from "./scaffold.js";
+import { chatEmployee } from "./chat.js";
+import {
+  compactEmployee,
+  consultMany,
+  delegateEmployee,
+  getEmployeeStatus,
+  type ConsultManyResult,
+  type DelegateResult,
+} from "./runtime.js";
 import type {
   EmployeePermissions,
   EmployeeToolConfig,
@@ -456,12 +465,311 @@ function runFire(args: string[]): number {
   return 0;
 }
 
-function notImplemented(command: string): number {
-  process.stderr.write(
-    `rteam: ${command} is not implemented in the task-group-2 core yet; it will be added with the RPC runner.\n`,
-  );
-  return 2;
+function parseTimeoutSeconds(value: string | undefined, fallbackMs = 600_000): number {
+  if (value === undefined) return fallbackMs;
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    usageError(`Timeout must be a positive number of seconds: ${value}`);
+  }
+  return Math.round(seconds * 1000);
 }
+
+function parsePositiveInteger(value: string | undefined, fallback: number, label: string): number {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1) {
+    usageError(`${label} must be a positive integer: ${value}`);
+  }
+  return number;
+}
+
+function parseRestartLimit(value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0) {
+    usageError(`Maximum restarts must be a non-negative integer: ${value}`);
+  }
+  return number;
+}
+
+function lockWaitNotice(target: string): (elapsedMs: number) => void {
+  let printed = false;
+  return (elapsedMs) => {
+    if (printed) return;
+    printed = true;
+    process.stderr.write(`rteam: waiting for ${target} lock (${Math.round(elapsedMs / 1000)}s)...\n`);
+  };
+}
+
+function formatUsage(usage: { input: number; output: number; totalTokens: number; cost: number }): string {
+  const cost = usage.cost > 0 ? `$${usage.cost.toFixed(4)}` : "$0";
+  return `${usage.input} in / ${usage.output} out / ${usage.totalTokens} total / ${cost}`;
+}
+
+const DELEGATE_USAGE = `Usage: rteam delegate <name...> --task <text> [options]
+
+Options:
+  --task <text>            Task to hand to the target employee (required)
+  --from <name>            Caller identity shown to the target (default: human)
+  --expected <text>        Expected output or completion criteria
+  --timeout <seconds>      Run timeout (default: 600)
+  --lock-timeout <seconds> Maximum time to wait for the employee lock
+  --json`;
+
+async function runDelegate(args: string[]): Promise<number> {
+  const parsed = parseCommand(
+    args,
+    {
+      task: { type: "string" },
+      from: { type: "string" },
+      expected: { type: "string" },
+      timeout: { type: "string" },
+      "lock-timeout": { type: "string" },
+    },
+    DELEGATE_USAGE,
+  );
+  if (parsed.values.help) {
+    process.stdout.write(`${DELEGATE_USAGE}\n`);
+    return 0;
+  }
+  const targets = parsed.positionals;
+  if (targets.length === 0) usageError("Missing target employee name", DELEGATE_USAGE);
+  const task = getString(parsed.values, "task");
+  if (task === undefined || task.trim().length === 0) usageError("Missing --task", DELEGATE_USAGE);
+  const timeoutMs = parseTimeoutSeconds(getString(parsed.values, "timeout"));
+  const lockTimeoutMs = parseTimeoutSeconds(getString(parsed.values, "lock-timeout"), 0);
+  const from = getString(parsed.values, "from") ?? "human";
+  const expectedOutput = getString(parsed.values, "expected");
+  const root = companyRootFromCwd();
+  const results: Array<{ target: string; result?: DelegateResult; error?: string }> = [];
+  let failed = false;
+
+  for (const target of targets) {
+    try {
+      const result = await delegateEmployee(
+        root,
+        target,
+        {
+          task,
+          from,
+          ...(expectedOutput === undefined ? {} : { expectedOutput }),
+        },
+        {
+          timeoutMs,
+          ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
+          onWait: lockWaitNotice(target),
+        },
+      );
+      results.push({ target, result });
+      if (!parsed.values.json) {
+        process.stdout.write(`--- ${target} (generation ${result.generation}) ---\n${result.text}\n`);
+        process.stdout.write(`usage: ${formatUsage(result.usage)}\n`);
+        for (const warning of result.uiWarnings) process.stderr.write(`rteam: ui: ${warning}\n`);
+      }
+    } catch (error) {
+      failed = true;
+      results.push({ target, error: asErrorMessage(error) });
+      process.stderr.write(`rteam: ${target}: ${asErrorMessage(error)}\n`);
+    }
+  }
+  if (parsed.values.json) printJson(results);
+  return failed ? 1 : 0;
+}
+
+const CONSULT_USAGE = `Usage: rteam consult <name...> --question <text> [options]
+
+Options:
+  --question <text>        Question for the target employee (required)
+  --from <name>            Caller identity shown to the target (default: human)
+  --concurrency <n>        Parallel consultations (default: 4)
+  --timeout <seconds>      Run timeout per target (default: 600)
+  --json`;
+
+async function runConsult(args: string[]): Promise<number> {
+  const parsed = parseCommand(
+    args,
+    {
+      question: { type: "string" },
+      from: { type: "string" },
+      concurrency: { type: "string" },
+      timeout: { type: "string" },
+    },
+    CONSULT_USAGE,
+  );
+  if (parsed.values.help) {
+    process.stdout.write(`${CONSULT_USAGE}\n`);
+    return 0;
+  }
+  const targets = parsed.positionals;
+  if (targets.length === 0) usageError("Missing target employee name", CONSULT_USAGE);
+  const question = getString(parsed.values, "question");
+  if (question === undefined || question.trim().length === 0) {
+    usageError("Missing --question", CONSULT_USAGE);
+  }
+  const concurrency = parsePositiveInteger(getString(parsed.values, "concurrency"), 4, "Concurrency");
+  const timeoutMs = parseTimeoutSeconds(getString(parsed.values, "timeout"));
+  const from = getString(parsed.values, "from") ?? "human";
+  const root = companyRootFromCwd();
+  const results: ConsultManyResult[] = await consultMany(
+    root,
+    targets,
+    { question, from },
+    { timeoutMs, concurrency },
+  );
+  let failed = false;
+  for (const entry of results) {
+    if (entry.error) {
+      failed = true;
+      process.stderr.write(`rteam: ${entry.target}: ${entry.error}\n`);
+    } else if (entry.result && !parsed.values.json) {
+      process.stdout.write(`--- ${entry.target} ---\n${entry.result.text}\n`);
+      process.stdout.write(`usage: ${formatUsage(entry.result.usage)}\n`);
+      for (const warning of entry.result.uiWarnings) process.stderr.write(`rteam: ui: ${warning}\n`);
+    }
+  }
+  if (parsed.values.json) printJson(results);
+  return failed ? 1 : 0;
+}
+
+const COMPACT_USAGE = `Usage: rteam compact <name> [options]
+
+Options:
+  --timeout <seconds>      Compaction timeout (default: 600)
+  --lock-timeout <seconds> Maximum time to wait for the employee lock
+  --json`;
+
+async function runCompact(args: string[]): Promise<number> {
+  const parsed = parseCommand(
+    args,
+    {
+      timeout: { type: "string" },
+      "lock-timeout": { type: "string" },
+    },
+    COMPACT_USAGE,
+  );
+  if (parsed.values.help) {
+    process.stdout.write(`${COMPACT_USAGE}\n`);
+    return 0;
+  }
+  const name = requiredPositional(parsed.positionals, 0, "employee name", COMPACT_USAGE);
+  assertNoExtraPositionals(parsed.positionals, 1, COMPACT_USAGE);
+  const timeoutMs = parseTimeoutSeconds(getString(parsed.values, "timeout"));
+  const lockTimeoutMs = parseTimeoutSeconds(getString(parsed.values, "lock-timeout"), 0);
+  const result = await compactEmployee(companyRootFromCwd(), name, {
+    timeoutMs,
+    ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
+    onWait: lockWaitNotice(name),
+  });
+  if (parsed.values.json) {
+    printJson(result);
+  } else {
+    process.stdout.write(
+      `Compacted ${name}: generation ${result.oldGeneration} -> ${result.newGeneration} (${result.newFile})\n`,
+    );
+    process.stdout.write(`old: ${result.oldFile}\n`);
+    process.stdout.write(`summary: ${result.compaction.summary.length} chars, ${result.compaction.tokensBefore} tokens before\n`);
+  }
+  return 0;
+}
+
+const CHAT_USAGE = `Usage: rteam chat <name> [options]
+
+Options:
+  --max-restarts <n>       Maximum automatic generation restarts (default: 8)
+  --json                   Print a summary after the TUI exits`;
+
+async function runChat(args: string[]): Promise<number> {
+  const parsed = parseCommand(
+    args,
+    { "max-restarts": { type: "string" } },
+    CHAT_USAGE,
+  );
+  if (parsed.values.help) {
+    process.stdout.write(`${CHAT_USAGE}\n`);
+    return 0;
+  }
+  const name = requiredPositional(parsed.positionals, 0, "employee name", CHAT_USAGE);
+  assertNoExtraPositionals(parsed.positionals, 1, CHAT_USAGE);
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    if (process.env.RTEAM_ALLOW_NON_TTY !== "1") {
+      throw new RteamError(
+        "TASK_FAILED",
+        "rteam chat requires an interactive terminal (stdin and stdout must be TTYs)",
+        { hint: "Run it directly in a terminal, or set RTEAM_ALLOW_NON_TTY=1 for test harnesses." },
+      );
+    }
+  }
+  const maxRestarts = parseRestartLimit(getString(parsed.values, "max-restarts"), 8);
+  const result = await chatEmployee(companyRootFromCwd(), name, {
+    maxRestarts,
+    onWait: lockWaitNotice(name),
+  });
+  if (parsed.values.json) {
+    printJson(result);
+  } else if (result.interruptedBy) {
+    process.stderr.write(`rteam: chat interrupted by ${result.interruptedBy}\n`);
+  } else if (result.exitCode !== 0) {
+    process.stderr.write(`rteam: chat exited with code ${result.exitCode}\n`);
+  }
+  return result.exitCode;
+}
+
+const STATUS_USAGE = `Usage: rteam status [name] [options]
+
+Options:
+  --all                    Include inactive employees
+  --json`;
+
+async function runStatus(args: string[]): Promise<number> {
+  const parsed = parseCommand(args, { all: { type: "boolean" } }, STATUS_USAGE);
+  if (parsed.values.help) {
+    process.stdout.write(`${STATUS_USAGE}\n`);
+    return 0;
+  }
+  assertNoExtraPositionals(parsed.positionals, 1, STATUS_USAGE);
+  const root = companyRootFromCwd();
+  const explicitName = parsed.positionals[0];
+  const targets = explicitName === undefined
+    ? listEmployees(root)
+        .filter((entry) => entry.employee !== undefined)
+        .filter((entry) => parsed.values.all || entry.employee?.metadata.active !== false)
+        .map((entry) => entry.name)
+    : [explicitName];
+  const results: Array<{ target: string; status?: Awaited<ReturnType<typeof getEmployeeStatus>>; error?: string }> = [];
+  let failed = false;
+  for (const target of targets) {
+    try {
+      results.push({ target, status: await getEmployeeStatus(root, target) });
+    } catch (error) {
+      failed = true;
+      results.push({ target, error: asErrorMessage(error) });
+    }
+  }
+  if (parsed.values.json) {
+    printJson(results);
+    return failed ? 1 : 0;
+  }
+  if (results.length === 0) {
+    process.stdout.write("(no employees)\n");
+    return 0;
+  }
+  process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tCONTEXT\tACTIVITY\n");
+  for (const entry of results) {
+    if (!entry.status) {
+      process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
+      continue;
+    }
+    const status = entry.status;
+    const context = status.contextUsage?.percent === undefined ? "-" : `${status.contextUsage.percent}%`;
+    process.stdout.write(
+      `${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${context}\t${status.recentActivity ?? "-"}\n`,
+    );
+    if (status.error) process.stderr.write(`rteam: ${status.target}: ${status.error}\n`);
+    for (const warning of status.uiWarnings) process.stderr.write(`rteam: ui: ${warning}\n`);
+  }
+  return failed ? 1 : 0;
+}
+
 
 const HELP = `rteam ${VERSION}
 
@@ -475,12 +783,15 @@ Commands:
   update <name>                Change description, model, tools, skills, AGENTS, permissions
   history <name>               Show generation files
   fire <name>                  Mark inactive (or --purge --yes to delete)
-  delegate|consult|compact|chat|status
-                               Added with the RPC runner in task group 3
+  delegate <name...>           Hand a task to one or more employees
+  consult <name...>            Ask one-shot questions without writing their sessions
+  compact <name>               Compact and create a new generation
+  chat <name>                  Open the employee TUI
+  status [name]                Show busy state and context usage
 
 Run "rteam <command> --help" for command options.`;
 
-export function main(argv: string[] = process.argv.slice(2)): number {
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const [command, ...args] = argv;
   if (command === undefined || command === "--help" || command === "-h" || command === "help") {
     process.stdout.write(`${HELP}\n`);
@@ -493,25 +804,29 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   try {
     switch (command) {
       case "init":
-        return runInit(args);
+        return await runInit(args);
       case "list":
-        return runList(args);
+        return await runList(args);
       case "show":
-        return runShow(args);
+        return await runShow(args);
       case "history":
-        return runHistory(args);
+        return await runHistory(args);
       case "recruit":
-        return runRecruit(args);
+        return await runRecruit(args);
       case "update":
-        return runUpdate(args);
+        return await runUpdate(args);
       case "fire":
-        return runFire(args);
+        return await runFire(args);
       case "delegate":
+        return await runDelegate(args);
       case "consult":
+        return await runConsult(args);
       case "compact":
+        return await runCompact(args);
       case "chat":
+        return await runChat(args);
       case "status":
-        return notImplemented(command);
+        return await runStatus(args);
       default:
         usageError(`Unknown command "${command}"`, HELP);
     }
@@ -526,7 +841,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
       if (process.env.RTEAM_DEBUG) process.stderr.write(`${error.stack ?? ""}\n`);
       return 1;
     }
-    if (isRteamError(error) === false && error instanceof Error) {
+    if (error instanceof Error) {
       process.stderr.write(`rteam: ${error.message}\n`);
       if (process.env.RTEAM_DEBUG) process.stderr.write(`${error.stack ?? ""}\n`);
       return 1;
@@ -538,5 +853,10 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 
 const entry = process.argv[1];
 if (entry !== undefined && import.meta.url === pathToFileURL(entry).href) {
-  process.exitCode = main();
+  void main().then((code) => {
+    process.exitCode = code;
+  }, (error: unknown) => {
+    process.stderr.write(`rteam: ${asErrorMessage(error)}\n`);
+    process.exitCode = 1;
+  });
 }

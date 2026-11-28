@@ -2,12 +2,13 @@
 
 Persistent multi-agent team harness for the pi coding agent.
 
-This repository currently contains **Phase 1, task group 2**: the core data
-model, `.rteam` scaffolding, employee profiles, permissions, generation
-metadata, strict tool allowlists, and the administrative CLI.
+This repository currently contains **Phase 1, task groups 2 and 3**: the core
+data model, `.rteam` scaffolding, employee profiles, permissions, generation
+metadata, strict tool allowlists, the administrative CLI, the cross-process
+employee lock, the RPC runner, and `delegate`/`consult`/`compact`/`chat`/`status`.
 
-The RPC runner (`delegate`, `consult`, `compact`, `chat`, `status`) and the
-employee-side `rteam-agent` extension are the next implementation stages.
+The employee-side `rteam-agent` extension and the remaining generation
+supervisor work are the next implementation stages.
 
 ## Requirements
 
@@ -61,9 +62,42 @@ rteam history <name>
 rteam recruit <name> [options]
 rteam update <name> [options]
 rteam fire <name> [--purge --yes]
+rteam delegate <name...> --task <text>
+rteam consult <name...> --question <text>
+rteam compact <name>
+rteam chat <name>
+rteam status [name]
 ```
 
 Run `rteam <command> --help` for options.
+
+## RPC execution model
+
+Non-interactive work uses a short-lived `pi --mode rpc` subprocess per call:
+
+```text
+pi --mode rpc -na --agent-dir <employeeDir> --session <absolute-file> --tools <allowlist>
+```
+
+`delegate`, `compact`, and `chat` take the employee's cross-process FIFO lock.
+`consult` copies a trimmed snapshot of the current session to a temporary file
+and never writes back to the employee session. RPC extension dialogs are
+automatically cancelled so a task cannot hang waiting for a human.
+
+`rteam chat` requires an interactive TTY. It inherits the terminal, waits for
+the extension handoff marker in `sessions/handoff.json`, builds the next
+generation, and restarts the TUI. The handoff shape is:
+
+```json
+{"ok": true, "reason": "compact", "compactionId": "...", "at": 0}
+```
+
+The wrapper sets `RTEAM_EMPLOYEE`, `RTEAM_COMPANY_DIR`, `RTEAM_WORKSPACE`, and
+`RTEAM_HANDOFF_PATH` for the employee extension. `RTEAM_ALLOW_NON_TTY=1` is
+reserved for test harnesses.
+
+For tests or custom installations, set `RTEAM_PI_BIN` to the pi executable
+(or pass `piCommand` to the core runtime).
 
 ## Tool allowlists
 
@@ -81,8 +115,9 @@ npm test
 npm run build
 ```
 
-The test suite uses a temporary workspace and fake global credentials; it does
-not call a model provider.
+The test suite uses a temporary workspace, fake global credentials, and a fake
+`pi` process; it does not call a model provider. The RPC/lock/chat tests exercise
+the same process boundaries as production.
 
 ## Known limitations
 

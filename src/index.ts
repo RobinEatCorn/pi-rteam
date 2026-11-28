@@ -11,3 +11,8 @@ export * from "./scaffold.js";
 export * from "./operations.js";
 export * from "./guard.js";
 export * from "./lock.js";
+export * from "./generation-builder.js";
+export * from "./handoff.js";
+export * from "./rpc.js";
+export * from "./runtime.js";
+export * from "./chat.js";

@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { isRteamError } from "../src/errors.js";
+import { fireEmployee } from "../src/operations.js";
+import { createEmployeeLock } from "../src/lock.js";
+import {
+  chatEmployee,
+} from "../src/chat.js";
+import {
+  consultEmployee,
+  consultMany,
+  delegateEmployee,
+  getEmployeeStatus,
+  snapshotSession,
+} from "../src/runtime.js";
+import { makeWorkspace, recruitTestEmployee } from "./helpers.js";
+
+const FAKE_PI = resolve("test/fixtures/fake-pi.mjs");
+
+function addSessionEntries(workspace: string, session: string): void {
+  const header = { type: "session", version: 3, id: "runtime-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: workspace };
+  const entries = [
+    { type: "message", id: "u1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } },
+    { type: "message", id: "a1", parentId: "u1", timestamp: "2026-01-01T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "hi" }], stopReason: "stop" } },
+    { type: "compaction", id: "c1", parentId: "a1", timestamp: "2026-01-01T00:00:03.000Z", summary: "summary", firstKeptEntryId: "u1", tokensBefore: 10, systemMessage: { role: "system", content: "old" }, details: {} },
+  ];
+  writeFileSync(session, [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n", "utf8");
+}
+
+function fakeEnv(log: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return { FAKE_PI_LOG: log, ...extra };
+}
+
+function readLog(log: string): Array<Record<string, unknown>> {
+  return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+test("delegate sends a caller-aware task and returns final text/usage", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const log = join(workspace.root, "delegate.log");
+    const result = await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "Inspect the parser", from: "bob", expectedOutput: "A short report" },
+      { piCommand: [process.execPath, FAKE_PI], env: fakeEnv(log, { FAKE_PI_REPLY: "DELEGATE-OK" }), timeoutMs: 2_000 },
+    );
+    assert.equal(result.target, "alice");
+    assert.equal(result.from, "bob");
+    assert.equal(result.text, "DELEGATE-OK");
+    assert.equal(result.generation, 1);
+    assert.equal(result.sessionFile, recruited.sessionFile);
+    assert.equal(result.usage.totalTokens, 18);
+    const logEntries = readLog(log);
+    const prompt = logEntries.find((entry) => entry.event === "prompt");
+    assert.ok(prompt);
+    assert.match(String(prompt.message), /delegated task from bob/);
+    assert.match(String(prompt.message), /A short report/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate rejects inactive employees and provider failures", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    fireEmployee(workspace.root, "alice");
+    await assert.rejects(
+      delegateEmployee(workspace.root, "alice", { task: "x" }, {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(join(workspace.root, "inactive.log")),
+      }),
+      (error) => isRteamError(error) && error.code === "EMPLOYEE_INACTIVE",
+    );
+
+    // Reactivate for the provider-failure path.
+    const { readJsonFile, writeJsonAtomicSync } = await import("../src/fs-utils.js");
+    const metadata = readJsonFile(recruited.employee.metadataPath) as Record<string, unknown>;
+    metadata.active = true;
+    delete metadata.firedAt;
+    writeJsonAtomicSync(recruited.employee.metadataPath, metadata);
+    await assert.rejects(
+      delegateEmployee(workspace.root, "alice", { task: "x" }, {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(join(workspace.root, "error.log"), { FAKE_PI_PROMPT_MODE: "error" }),
+        timeoutMs: 2_000,
+      }),
+      (error) => isRteamError(error) && error.code === "TASK_FAILED",
+    );
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("two delegates to the same employee are serialized by the lock", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace);
+    const log = join(workspace.root, "serial.log");
+    const env = fakeEnv(log, { FAKE_PI_REPLY: "SERIAL-OK", FAKE_PI_PROMPT_DELAY: "120" });
+    const [a, b] = await Promise.all([
+      delegateEmployee(workspace.root, "alice", { task: "first" }, {
+        piCommand: [process.execPath, FAKE_PI], env, timeoutMs: 3_000,
+      }),
+      delegateEmployee(workspace.root, "alice", { task: "second" }, {
+        piCommand: [process.execPath, FAKE_PI], env, timeoutMs: 3_000,
+      }),
+    ]);
+    assert.equal(a.text, "SERIAL-OK");
+    assert.equal(b.text, "SERIAL-OK");
+    const entries = readLog(log);
+    const starts = entries.filter((entry) => entry.event === "start");
+    const exits = entries.filter((entry) => entry.event === "process-exit");
+    assert.equal(starts.length, 2);
+    assert.equal(exits.length, 2);
+    assert.ok((starts[1] as { at: number }).at >= (exits[0] as { at: number }).at);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("consult uses a snapshot and does not modify the target session", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    addSessionEntries(workspace.root, recruited.sessionFile);
+    const before = readFileSync(recruited.sessionFile);
+    const beforeHash = createHash("sha256").update(before).digest("hex");
+    const beforeMtime = statSync(recruited.sessionFile).mtimeMs;
+    const log = join(workspace.root, "consult.log");
+    const result = await consultEmployee(
+      workspace.root,
+      "alice",
+      { question: "What did we discuss?", from: "carol" },
+      { piCommand: [process.execPath, FAKE_PI], env: fakeEnv(log, { FAKE_PI_REPLY: "CONSULT-OK" }), timeoutMs: 2_000 },
+    );
+    assert.equal(result.text, "CONSULT-OK");
+    assert.equal(result.from, "carol");
+    const after = readFileSync(recruited.sessionFile);
+    assert.equal(createHash("sha256").update(after).digest("hex"), beforeHash);
+    assert.equal(statSync(recruited.sessionFile).mtimeMs, beforeMtime);
+    const entries = readLog(log);
+    const prompt = entries.find((entry) => entry.event === "prompt");
+    assert.match(String(prompt?.message), /one-shot consultation/);
+    assert.match(String(prompt?.message), /Do not use tools/);
+    const start = entries.find((entry) => entry.event === "start");
+    assert.notEqual(start?.session, recruited.sessionFile);
+    assert.match(String(start?.session), /rteam-consult-/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("snapshotSession trims a torn trailing JSONL line", () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    addSessionEntries(workspace.root, recruited.sessionFile);
+    writeFileSync(recruited.sessionFile, `${readFileSync(recruited.sessionFile, "utf8")}{"type":"message","id":"torn"`, "utf8");
+    const snapshot = snapshotSession(recruited.sessionFile);
+    try {
+      const text = readFileSync(snapshot.file, "utf8");
+      assert.equal(text.includes('"torn"'), false);
+      assert.ok(text.endsWith("\n"));
+    } finally {
+      rmSync(snapshot.directory, { recursive: true, force: true });
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("consultMany isolates failures and respects concurrency", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    fireEmployee(workspace.root, "bob");
+    const results = await consultMany(
+      workspace.root,
+      ["alice", "bob"],
+      { question: "status?" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(join(workspace.root, "many.log"), { FAKE_PI_REPLY: "MANY-OK" }),
+        timeoutMs: 2_000,
+        concurrency: 2,
+      },
+    );
+    assert.equal(results.find((result) => result.target === "alice")?.result?.text, "MANY-OK");
+    assert.match(results.find((result) => result.target === "bob")?.error ?? "", /inactive/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status reads RPC state and lock ownership without taking the lock", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    const status = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(join(workspace.root, "status.log")),
+    });
+    assert.equal(status.active, true);
+    assert.equal(status.busy, false);
+    assert.equal(status.model, "fake/fake-model");
+    assert.equal(status.contextUsage?.percent, 1.8);
+    assert.equal(status.generation, 1);
+
+    const lock = createEmployeeLock(join(workspace.root, ".rteam"), "alice");
+    const handle = await lock.acquire();
+    try {
+      const busy = await getEmployeeStatus(workspace.root, "alice", {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(join(workspace.root, "status-busy.log")),
+      });
+      assert.equal(busy.busy, true);
+      assert.equal(busy.lockOwner?.pid, process.pid);
+    } finally {
+      await handle.release();
+    }
+    assert.equal(recruited.employee.metadata.generation.current, 1);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("chat restarts the TUI after a handoff and advances one generation", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    addSessionEntries(workspace.root, recruited.sessionFile);
+    const log = join(workspace.root, "chat.log");
+    const marker = join(workspace.root, "tui-marker");
+    const result = await chatEmployee(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(log, { FAKE_PI_TUI_HANDOFF: "1", FAKE_PI_TUI_MARKER: marker }),
+      maxRestarts: 2,
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.restarts, 1);
+    assert.equal(result.generation, 2);
+    const entries = readLog(log);
+    assert.equal(entries.filter((entry) => entry.event === "start" && entry.mode !== "rpc").length, 2);
+    const current = joinedCurrent(workspace.root);
+    assert.match(readFileSync(current, "utf8"), /"type":"compaction"/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+function joinedCurrent(workspaceRoot: string): string {
+  const metadata = JSON.parse(readFileSync(join(workspaceRoot, ".rteam", "employees", "alice", "employee.json"), "utf8")) as {
+    generation: { currentFile: string };
+  };
+  return join(workspaceRoot, ".rteam", "employees", "alice", metadata.generation.currentFile);
+}

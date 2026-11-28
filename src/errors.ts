@@ -22,7 +22,16 @@ export type RteamErrorCode =
   | "SKILL_ALREADY_EXISTS"
   | "PURGE_CONFIRMATION_REQUIRED"
   | "ATOMIC_WRITE_FAILED"
-  | "LOCK_TIMEOUT";
+  | "LOCK_TIMEOUT"
+  | "RPC_SPAWN_FAILED"
+  | "RPC_COMMAND_FAILED"
+  | "RPC_TIMEOUT"
+  | "RPC_EXITED"
+  | "RPC_PROTOCOL_ERROR"
+  | "TASK_FAILED"
+  | "TASK_ABORTED"
+  | "TASK_TIMEOUT"
+  | "HANDOFF_INVALID";
 
 export class RteamError extends Error {
   readonly code: RteamErrorCode;

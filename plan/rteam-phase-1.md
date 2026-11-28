@@ -3,7 +3,7 @@
 > 目标目录：`.rteam/`（当前工作区下）
 > 计划文件：`plan/rteam-phase-1.md`
 > 探查报告：`plan/rteam-phase-1-probe-report.md`（任务组 1 已完成并确认）
-> 当前阶段：任务组 2 已完成；任务组 3 尚未开始。任务组 1 的残余验证项见下文。
+> 当前阶段：任务组 3 已完成；任务组 4 尚未开始。任务组 1 的残余验证项见下文。
 
 ---
 
@@ -241,13 +241,13 @@
 
 ---
 
-### 📦 任务组 3：`rteam` CLI 与 RPC 运行器
+### ✅ 任务组 3：`rteam` CLI 与 RPC 运行器（已完成）
 
 - **难度评级**：⭐⭐⭐ [困难]
 - **目标**：实现人类命令入口、统一 RPC 子进程运行器、锁/FIFO、派活/咨询/compact/chat。
 - **具体行动项**：
-  - [ ] CLI 入口与命令路由：`init/list/show/recruit/update/fire/chat/delegate/consult/compact/history/status`。
-  - [ ] 实现统一 RPC 运行器：
+  - [x] CLI 入口与命令路由：`init/list/show/recruit/update/fire/chat/delegate/consult/compact/history/status`。
+  - [x] 实现统一 RPC 运行器：
     - spawn `pi --mode rpc -na --agent-dir <employeeDir> --session <absolute-file> --tools <allowlist>`，cwd=工作区。
     - 自行实现 JSONL RPC 客户端：命令 id、响应关联、事件收集、stdout 背压、stderr 诊断。
     - 支持命令：`prompt`、`abort`、`compact`、`get_state`、`get_messages`、`get_session_stats`、`set_auto_compaction`。
@@ -255,35 +255,39 @@
     - 等待 `agent_settled`；从 `message_end` / `get_messages` 提取最终 assistant 文本和 usage。
     - 识别 `compaction_end`、`compaction_start`、`agent_end`、`willRetry`、错误/abort/length。
     - 关闭 stdin 触发优雅退出；超时/取消用 RPC `abort`，grace 后 SIGTERM/SIGKILL。
-  - [ ] 实现员工锁/FIFO：
+  - [x] 实现员工锁/FIFO：
     - `delegate`、`chat`、`compact` 获取写锁；
     - 排队等待，不打断当前任务；
     - 支持 stale lock 清理和进程退出清理。
-  - [ ] 实现 `rteam delegate`：
+  - [x] 实现 `rteam delegate`：
     - 目标员工当前代 session；
     - 任务消息包含调用方、任务、期望输出；
     - 同步等待，返回最终答复 + 状态/usage；
     - 支持一次派给多个目标时默认串行（如实现）。
-  - [ ] 实现 `rteam consult`：
+  - [x] 实现 `rteam consult`：
     - 复制目标当前代 session 到临时文件；读取到最后一个完整 JSONL 行，避免 torn line；
     - 以员工 `agentDir` + 临时 session 启动 RPC；
     - 用户消息包含“一次性咨询、基于经验一轮回答、不要用工具探查”；
     - 不写回原 session，结束后删除临时文件；
     - 支持多目标并行，带并发上限；失败隔离；不占用目标写锁。
-  - [ ] 实现 `rteam compact`：
+  - [x] 实现 `rteam compact`：
     - 获取目标员工写锁；
     - 启动短命 RPC，发送 `compact`；
     - 保存 compaction 结果，交给代际模块创建新代；
     - 更新 current pointer，输出旧/新代信息。
-  - [ ] 实现 `rteam chat`：
+  - [x] 实现 `rteam chat`：
     - 获取员工写锁；
     - spawn 交互 TUI：`pi -na --agent-dir <employeeDir> --session <current-gen> --tools <allowlist>`，stdio 继承，cwd=工作区；
     - 处理退出码和信号；
     - 若检测到 handoff/marker，创建新代并自动重启 TUI；
     - 支持一次 chat 多次 compact/重启，带最大重启次数保护；
     - 退出后释放锁。
-  - [ ] 实现 `rteam status`：忙碌/空闲、当前代、最近活动、上下文占用（RPC `get_state`/`get_session_stats`，不加写锁）。
-  - [ ] 用 fake `pi` 脚本做 CLI/RPC 运行器测试，避免测试依赖真实模型。
+  - [x] 实现 `rteam status`：忙碌/空闲、当前代、最近活动、上下文占用（RPC `get_state`/`get_session_stats`，不加写锁）。
+  - [x] 用 fake `pi` 脚本做 CLI/RPC 运行器测试，避免测试依赖真实模型。
+- **实现位置（2026-11）**：`src/rpc.ts`、`src/lock.ts`、`src/runtime.ts`、`src/chat.ts`、`src/handoff.ts`、`src/generation-builder.ts`，CLI 路由在 `src/cli.ts`；测试在 `test/rpc.test.ts`、`test/lock.test.ts`、`test/runtime.test.ts`、`test/generation-builder.test.ts`、`test/cli.test.ts`。
+- **验证**：`npm run typecheck` 通过；`npm test` 全部通过；真实 pi 1.7.0 RPC `get_state`/`get_session_stats` 验证通过。
+- **说明**：B2 代际构造器已提前实现，供 `compact` 和 `chat` handoff 使用；非交互 `delegate` 的自动 compact supervisor 仍属于任务组 5。
+
 - **验收标准**：
   - 人类可以完成 recruit → delegate → consult → compact → history → chat 的完整闭环；
   - 并发派活不会让同一员工的两个任务交错；

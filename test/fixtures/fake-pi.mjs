@@ -1,0 +1,238 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+function arg(name) {
+  const index = args.indexOf(name);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+const session = arg("--session");
+const mode = arg("--mode");
+const logPath = process.env.FAKE_PI_LOG;
+function log(record) {
+  if (!logPath) return;
+  fs.appendFileSync(logPath, `${JSON.stringify({ at: Date.now(), ...record })}\n`);
+}
+function handoffPath() {
+  return process.env.RTEAM_HANDOFF_PATH;
+}
+function readSessionEntries() {
+  if (!session || !fs.existsSync(session)) return [];
+  return fs.readFileSync(session, "utf8").split("\n").filter((line) => line.trim()).map((line) => {
+    try { return JSON.parse(line); } catch { return undefined; }
+  }).filter(Boolean);
+}
+function writeHandoff() {
+  const target = handoffPath();
+  if (!target) return;
+  const entries = readSessionEntries();
+  const compaction = [...entries].reverse().find((entry) => entry.type === "compaction");
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const tmp = `${target}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, `${JSON.stringify({
+    ok: true,
+    reason: "fake-tui-compact",
+    ...(compaction?.id ? { compactionId: compaction.id } : {}),
+    at: Date.now(),
+  })}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, target);
+}
+
+log({ event: "start", mode, session, args, handoff: handoffPath() });
+process.on("exit", () => log({ event: "process-exit", mode, session }));
+
+if (mode !== "rpc") {
+  const marker = process.env.FAKE_PI_TUI_MARKER;
+  const shouldHandoff = process.env.FAKE_PI_TUI_HANDOFF === "1" &&
+    (!marker || !fs.existsSync(marker));
+  if (shouldHandoff) {
+    if (marker) fs.writeFileSync(marker, "done\n");
+    writeHandoff();
+    log({ event: "tui-handoff", session });
+    process.exit(0);
+  }
+  const sleep = Number(process.env.FAKE_PI_TUI_SLEEP ?? 0);
+  setTimeout(() => {
+    log({ event: "tui-exit", session });
+    process.exit(Number(process.env.FAKE_PI_TUI_EXIT ?? 0));
+  }, sleep);
+} else {
+  let buffer = "";
+  let running = false;
+  let pendingUiId;
+  let seq = 0;
+  const send = (record) => {
+    try { process.stdout.write(`${JSON.stringify(record)}\n`); } catch { /* closed */ }
+  };
+  const respond = (command, success, data, error) => {
+    send({ type: "response", id: command.id, command: command.type, success, ...(data === undefined ? {} : { data }), ...(error === undefined ? {} : { error }) });
+  };
+  const assistant = (text, stopReason = "stop", extra = {}) => ({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: stopReason === "error" ? [] : [{ type: "text", text }],
+      stopReason,
+      usage: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, totalTokens: 18, cost: { total: 0.002 } },
+      ...(stopReason === "error" ? { errorMessage: "fake provider error" } : {}),
+      ...extra,
+    },
+  });
+  const settle = (text, stopReason = "stop", aborted = false) => {
+    running = false;
+    if (stopReason !== "error") send(assistant(text, stopReason));
+    else send(assistant("", "error"));
+    send({ type: "agent_end", messages: [] });
+    send({ type: "agent_settled", aborted });
+  };
+  const beginPrompt = (command) => {
+    log({ event: "prompt", message: command.message });
+    respond(command, true, { disposition: "started" });
+    const promptMode = process.env.FAKE_PI_PROMPT_MODE ?? "normal";
+    if (promptMode === "error") {
+      running = false;
+      send(assistant("", "error"));
+      send({ type: "agent_end", messages: [] });
+      send({ type: "agent_settled", aborted: false });
+      return;
+    }
+    if (promptMode === "length") {
+      settle("truncated", "length");
+      return;
+    }
+    if (promptMode === "abort") {
+      running = true;
+      return;
+    }
+    if (promptMode === "ui") {
+      const id = `ui-${++seq}`;
+      pendingUiId = id;
+      send({
+        type: "extension_ui_request",
+        id,
+        method: "confirm",
+        title: "Fake confirmation",
+        message: "Allow this?",
+      });
+      return;
+    }
+    const delay = promptMode === "slow" ? Number(process.env.FAKE_PI_PROMPT_DELAY ?? 1000) : 10;
+    running = true;
+    setTimeout(() => {
+      if (!running) return;
+      settle(process.env.FAKE_PI_REPLY ?? `FAKE-OK:${String(command.message ?? "").slice(0, 40)}`);
+    }, delay);
+  };
+  const handle = (command) => {
+    log({ event: "command", command: command.type, id: command.id });
+    switch (command.type) {
+      case "get_state":
+        respond(command, true, {
+          model: { provider: process.env.FAKE_PI_PROVIDER ?? "fake", id: process.env.FAKE_PI_MODEL ?? "fake-model", name: "Fake Model", contextWindow: 1000 },
+          thinkingLevel: "off",
+          isStreaming: running,
+          isCompacting: false,
+          sessionFile: session,
+          sessionId: "fake-session",
+          autoCompactionEnabled: false,
+          messageCount: readSessionEntries().length,
+        });
+        return;
+      case "get_session_stats":
+        respond(command, true, {
+          sessionFile: session,
+          sessionId: "fake-session",
+          userMessages: 1,
+          assistantMessages: 1,
+          toolCalls: 0,
+          toolResults: 0,
+          totalMessages: 2,
+          tokens: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, total: 18 },
+          cost: 0.002,
+          contextUsage: { tokens: 18, contextWindow: 1000, percent: 1.8 },
+        });
+        return;
+      case "set_auto_compaction":
+        respond(command, true);
+        return;
+      case "get_messages":
+        respond(command, true, { messages: [] });
+        return;
+      case "compact": {
+        const entries = readSessionEntries();
+        const last = entries.filter((entry) => entry.type !== "session").at(-1);
+        const first = entries.find((entry) => entry.type !== "session");
+        const id = `fakecomp-${process.pid}-${Date.now().toString(36)}`;
+        const compaction = {
+          type: "compaction",
+          id,
+          parentId: last?.id ?? null,
+          timestamp: new Date().toISOString(),
+          summary: "FAKE-COMPACTION-SUMMARY",
+          firstKeptEntryId: first?.id ?? id,
+          tokensBefore: 100,
+          details: {},
+        };
+        if (session) fs.appendFileSync(session, `${JSON.stringify(compaction)}\n`);
+        log({ event: "compaction", id, session });
+        respond(command, true, {
+          summary: compaction.summary,
+          firstKeptEntryId: compaction.firstKeptEntryId,
+          tokensBefore: compaction.tokensBefore,
+          estimatedTokensAfter: 20,
+          details: {},
+        });
+        send({ type: "compaction_start", reason: "manual" });
+        send({ type: "compaction_end", reason: "manual", result: {
+          summary: compaction.summary,
+          firstKeptEntryId: compaction.firstKeptEntryId,
+          tokensBefore: compaction.tokensBefore,
+          estimatedTokensAfter: 20,
+          details: {},
+        }, aborted: false, willRetry: false });
+        return;
+      }
+      case "prompt":
+        beginPrompt(command);
+        return;
+      case "abort":
+        respond(command, true);
+        if (running || pendingUiId) {
+          running = false;
+          pendingUiId = undefined;
+          send({ type: "agent_settled", aborted: true });
+        }
+        return;
+      default:
+        respond(command, false, undefined, `fake pi does not implement ${command.type}`);
+    }
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, index).replace(/\r$/, "");
+      buffer = buffer.slice(index + 1);
+      if (!line.trim()) continue;
+      let record;
+      try { record = JSON.parse(line); } catch { continue; }
+      if (record.type === "extension_ui_response") {
+        log({ event: "ui-response", id: record.id, cancelled: record.cancelled === true, confirmed: record.confirmed });
+        if (pendingUiId !== undefined && record.id === pendingUiId) {
+          pendingUiId = undefined;
+          running = false;
+          settle(process.env.FAKE_PI_UI_REPLY ?? "FAKE-UI-CANCELLED");
+        }
+        continue;
+      }
+      handle(record);
+    }
+  });
+  process.stdin.on("end", () => {
+    log({ event: "stdin-end" });
+    process.exit(0);
+  });
+}
