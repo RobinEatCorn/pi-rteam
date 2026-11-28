@@ -209,38 +209,44 @@ export default createRteamAgentExtension({
   - 人为制造 `dist` 漂移时 `check-dist` 以非零退出，CI 可据此失败；
   - `npm run acceptance` 通过。
 
-### 📦 任务组 3：CLI 安装路径与 `rteam doctor`
+### ✅ 任务组 3：CLI 安装路径与 `rteam doctor`（已完成）
 
 - **难度评级**：⭐⭐ [中等]
+- **状态**：已完成（2026-11）。`build` → `compile` 重命名和无 flag Git 安装均已验证；实现提交见 `f13e551`。
 - **目标**：给用户一条可靠、可诊断的 CLI 安装路径，并且安装时不需要额外 npm flag。
 - **行动项**：
-  - [ ] **重命名 build 脚本（解决 npm 11.13.0 Git 安装 symlink 问题）**：
-    - `package.json` 的 `build` 改为 `compile`；**不要保留同名 `build` alias**，否则仍会触发 npm 行为。
-    - 更新 `release:check`、`pretest`、`prepublishOnly`、`scripts/check-dist.sh`、`scripts/acceptance.sh`、README/docs 中所有 `npm run build` 引用。
-    - 确保没有 `prepare`/`prepack`/`postinstall` 等会触发 Git 安装 symlink 的脚本。
-    - 验证 `npm install -g git+...` 不加 `--install-links=true` 可用。
-  - [ ] 新增 `rteam doctor`：
-    - Node 版本 >= 20；
-    - `pi --version` >= 1.7.0；
-    - `pi` 在 PATH，或 `RTEAM_PI_BIN` 指向可执行文件；
-    - 当前包 `dist/cli.js` 存在且可执行；
-    - 全局 auth/models 状态；
+  - [x] **重命名 build 脚本（解决 npm 11.13.0 Git 安装 symlink 问题）**：
+    - `package.json` 的 `build` 改为 `compile`；没有保留同名 `build` alias。
+    - 更新了 `release:check`、`pretest`、`prepublishOnly`、`scripts/check-dist.sh`、`scripts/acceptance.sh`、README、`docs/release.md`、`docs/acceptance.md` 中所有命令引用。
+    - 确认没有 `build`、`prepare`、`prepack`、`postinstall` 脚本。
+    - 干净 clone + `npm install -g git+file://...` 不加 `--install-links=true` 通过，安装结果为普通目录而不是 symlink。
+  - [x] 新增 `rteam doctor`：
+    - Node.js >= 20；
+    - `pi` 在 PATH 或 `RTEAM_PI_BIN` 指向可执行文件，并检查 `pi --version` >= 1.7.0；
+    - 当前包 `dist/cli.js` 存在、可执行、带 Node shebang；
+    - 全局 `auth.json` / `models.json` 状态；
     - 当前工作区 `.rteam` 状态；
-    - 锁目录可写。
-  - [ ] README 安装矩阵：
+    - `.rteam/locks` 可写（目录不存在时探测 `.rteam`，不创建持久状态）。
+    - 支持 `--json`、`--global-agent-dir <dir>`；错误退出 1，仅 warning 退出 0。
+  - [x] README 安装矩阵：
     - 推荐：`npm install -g rteam`（发布后）；
     - GitHub 直装：`npm install -g git+https://github.com/RobinEatCorn/pi-rteam.git`（无需额外 flag；tarball 更稳定）；
     - tarball：`npm install -g ./rteam-0.1.0.tgz`；
     - 开发：`npm install && npm run compile && npm link`；
     - 明确：`pi install` 不是 rteam CLI 的安装方式。
-  - [ ] 添加安装 smoke 测试：
+  - [x] 添加 `scripts/install-smoke.sh` 和 `npm run test:install`：
     - `npm pack` → 临时 prefix 全局安装 → `rteam --version` → `rteam doctor`；
-    - 干净 clone + `npm install -g git+file://...`（不带 `--install-links`）→ `rteam --version`；
+    - 干净 clone + `npm install -g git+file://...`（不带 `--install-links`）→ 检查安装目录不是 symlink → `rteam --version` → `rteam doctor`；
     - 干净 clone + `npm install -g --install-links=true ...` 只作为 npm 回归对照，不作为用户路径。
-  - [ ] 处理 `RTEAM_PI_BIN` 在 doctor 中的诊断。
-- **验收**：
-  - 新用户按 README 能安装并运行 `rteam doctor`；
-  - 安装失败时 doctor/README 能指出是 Node、pi、dist 还是 PATH 问题。
+  - [x] 处理 `RTEAM_PI_BIN` 在 doctor 中的诊断：
+    - 覆盖缺失路径、非可执行文件、版本过旧、PATH 回退；
+    - 有单元测试覆盖。
+- **验收结果**：
+  - `npm run test:install` 通过：tarball 安装、无 flag Git 安装、Git 回归对照均成功；
+  - `rteam doctor` 在健康安装上退出 0；Node/pi/dist/workspace 问题会退出 1；
+  - `npm test` 88/88 通过（新增 8 项 doctor 测试）；
+  - `npm run acceptance` 通过（验收脚本包含 doctor 检查）；
+  - README 安装矩阵不含 `--install-links=true`，用户不会看到该 workaround。
 
 ### ⏸️ 任务组 4：`pi install` 兼容层（D1=A，不执行）
 
