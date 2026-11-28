@@ -28,9 +28,11 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && chmod +x dist/cli.js",
+    "check-dist": "bash scripts/check-dist.sh",
     "test": "tsx --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "acceptance": "bash scripts/acceptance.sh",
+    "release:check": "npm run typecheck && npm run check-dist && npm test && npm run build && npm pack --dry-run",
     "prepublishOnly": "npm run build && npm test",
     "pretest": "npm run build"
   },

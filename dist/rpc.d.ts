@@ -1,0 +1,222 @@
+import { type ChildProcessWithoutNullStreams } from "node:child_process";
+export interface RpcEventRecord {
+    type: string;
+    [key: string]: unknown;
+}
+export interface RpcResponseRecord {
+    type: "response";
+    id?: string;
+    command: string;
+    success: boolean;
+    data?: unknown;
+    error?: string;
+}
+export interface RpcUiRequest {
+    type: "extension_ui_request";
+    id: string;
+    method: string;
+    [key: string]: unknown;
+}
+export type RpcRecord = RpcEventRecord | RpcResponseRecord | RpcUiRequest;
+export interface RpcUsage {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cost: number;
+}
+export interface RpcAssistantMessage {
+    role: "assistant";
+    content?: Array<{
+        type?: string;
+        text?: string;
+        [key: string]: unknown;
+    }>;
+    stopReason?: string;
+    errorMessage?: string;
+    usage?: Record<string, unknown>;
+    [key: string]: unknown;
+}
+export interface RpcCompactionEvent {
+    type: "compaction_end";
+    reason?: string;
+    result?: RpcCompactionResult;
+    aborted?: boolean;
+    willRetry?: boolean;
+    errorMessage?: string;
+    [key: string]: unknown;
+}
+export interface RpcCompactionResult {
+    summary: string;
+    firstKeptEntryId: string;
+    tokensBefore: number;
+    estimatedTokensAfter?: number;
+    usage?: Record<string, unknown>;
+    details?: unknown;
+    [key: string]: unknown;
+}
+export interface RpcRunResult {
+    disposition: "started" | "queued" | "handled" | "unknown";
+    text: string;
+    stopReason: string | undefined;
+    aborted: boolean;
+    assistantMessages: RpcAssistantMessage[];
+    usage: RpcUsage;
+    events: RpcEventRecord[];
+    compactions: RpcCompactionEvent[];
+    elapsedMs: number;
+}
+export interface RpcState {
+    model?: {
+        provider?: string;
+        id?: string;
+        name?: string;
+        contextWindow?: number;
+        [key: string]: unknown;
+    };
+    thinkingLevel?: string;
+    isStreaming?: boolean;
+    isCompacting?: boolean;
+    sessionFile?: string;
+    sessionId?: string;
+    autoCompactionEnabled?: boolean;
+    messageCount?: number;
+    pendingMessageCount?: number;
+    [key: string]: unknown;
+}
+export interface RpcSessionStats {
+    sessionFile?: string;
+    sessionId?: string;
+    userMessages?: number;
+    assistantMessages?: number;
+    toolCalls?: number;
+    toolResults?: number;
+    totalMessages?: number;
+    tokens?: {
+        input?: number;
+        output?: number;
+        cacheRead?: number;
+        cacheWrite?: number;
+        total?: number;
+    };
+    cost?: number;
+    contextUsage?: {
+        tokens?: number;
+        contextWindow?: number;
+        percent?: number;
+    };
+    [key: string]: unknown;
+}
+export interface RpcProcessOptions {
+    workspaceRoot: string;
+    companyDir: string;
+    employeeName: string;
+    employeeDir: string;
+    sessionFile: string;
+    tools: readonly string[];
+    cwd?: string;
+    /** Command plus optional leading args. Defaults to RTEAM_PI_BIN or "pi". */
+    piCommand?: readonly string[];
+    env?: NodeJS.ProcessEnv;
+    commandTimeoutMs?: number;
+    onStderr?: (chunk: string) => void;
+    onEvent?: (event: RpcEventRecord) => void;
+    onUiRequest?: (request: RpcUiRequest) => void;
+}
+export interface EventWaitOptions {
+    afterSeq?: number;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+}
+export interface EventWaiter<T = RpcEventRecord> {
+    promise: Promise<T>;
+    cancel(): void;
+}
+export declare class RpcProcess {
+    readonly child: ChildProcessWithoutNullStreams;
+    readonly employeeName: string;
+    readonly employeeDir: string;
+    readonly sessionFile: string;
+    private readonly workspaceRoot;
+    private readonly companyDir;
+    private readonly commandTimeoutMs;
+    private readonly onStderr;
+    private readonly onEvent;
+    private readonly onUiRequest;
+    private readonly pending;
+    private readonly eventHistory;
+    private readonly eventListeners;
+    private readonly exitListeners;
+    private readonly uiRequestsSeen;
+    private readonly uiWarningsSeen;
+    private writeTail;
+    private readonly exitPromise;
+    private resolveExit;
+    private eventSeq;
+    private requestSeq;
+    private buffer;
+    private closing;
+    private exited;
+    private exitInfo;
+    private spawnError;
+    private stderrText;
+    constructor(options: RpcProcessOptions);
+    get pid(): number | undefined;
+    get closed(): boolean;
+    get stderr(): string;
+    get uiRequests(): readonly RpcUiRequest[];
+    get uiWarnings(): readonly string[];
+    get events(): readonly RpcEventRecord[];
+    get exit(): Promise<RpcExitInfo>;
+    send<T = unknown>(command: Record<string, unknown> & {
+        type: string;
+    }, options?: {
+        timeoutMs?: number;
+    }): Promise<T>;
+    getState(): Promise<RpcState>;
+    getMessages(): Promise<unknown[]>;
+    getSessionStats(): Promise<RpcSessionStats>;
+    setAutoCompaction(enabled: boolean): Promise<void>;
+    compact(options?: {
+        customInstructions?: string;
+        timeoutMs?: number;
+    }): Promise<RpcCompactionResult>;
+    abort(): Promise<void>;
+    prompt(message: string, timeoutMs?: number): Promise<{
+        disposition: string;
+    }>;
+    /**
+     * Wait for the run that follows a prompt to settle. Subscribe before sending
+     * the prompt so a fast completion cannot be missed.
+     */
+    promptAndSettle(message: string, options?: {
+        timeoutMs?: number;
+        signal?: AbortSignal;
+        acceptanceTimeoutMs?: number;
+    }): Promise<RpcRunResult>;
+    waitForEvent(predicate: (event: RpcEventRecord) => boolean, options?: EventWaitOptions): EventWaiter;
+    close(graceMs?: number): Promise<void>;
+    private enqueueWrite;
+    private handleStdout;
+    private handleRecord;
+    private handleUiRequest;
+    private handleStderr;
+    private handleChildError;
+    private handleExit;
+    private failPending;
+    private stderrTail;
+    /**
+     * Build a run result from already-seen events. The supervisor uses this to
+     * keep partial usage after intentionally aborting a run at a compaction
+     * safe point.
+     */
+    resultSince(disposition: RpcRunResult["disposition"], startSeq: number, elapsedMs: number, settled: RpcEventRecord | undefined): RpcRunResult;
+}
+export interface RpcExitInfo {
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    stderr: string;
+}
+export declare function formatExit(info: RpcExitInfo): string;
+//# sourceMappingURL=rpc.d.ts.map

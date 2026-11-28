@@ -723,6 +723,12 @@ npm run acceptance
 
 - Production TypeScript is in `src/`; tests are in `test/`.
 - Build output is `dist/cli.js` and the library modules.
+- `dist/` is committed so a clean Git install is runnable without a build. Never
+  edit `dist/` by hand; run `npm run build` and commit the result with the source
+  change. See [`docs/release.md`](docs/release.md).
+- `npm run check-dist` rebuilds in a temporary directory and fails if the
+  committed `dist/` has drifted. `npm run release:check` combines typecheck,
+  dist verification, tests, build, and `npm pack --dry-run`.
 - `npm test` uses `test/fixtures/fake-pi.mjs`; it does not call a model provider.
 - `npm run acceptance` adds deterministic CLI end-to-end checks on top of the
   test suite.
