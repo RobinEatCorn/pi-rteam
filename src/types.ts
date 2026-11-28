@@ -1,0 +1,277 @@
+/** Public data model for rteam Phase 1. */
+
+export const COMPANY_SCHEMA_VERSION = 1 as const;
+export const EMPLOYEE_SCHEMA_VERSION = 1 as const;
+export const SESSION_VERSION = 3 as const;
+export const COMPANY_DIR_NAME = ".rteam";
+export const COMPANY_FILE = "company.json";
+export const EMPLOYEE_FILE = "employee.json";
+export const DEFAULT_EMPLOYEE_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
+export type DiagnosticSeverity = "error" | "warning" | "info";
+
+export interface Diagnostic {
+  severity: DiagnosticSeverity;
+  code: string;
+  message: string;
+  field?: string;
+}
+
+export interface CompanyMetadata {
+  schemaVersion: typeof COMPANY_SCHEMA_VERSION;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EmployeePermissions {
+  /** May hand work to another employee. */
+  delegate: boolean;
+  /** May ask another employee a one-shot question without writing to their session. */
+  consult: boolean;
+  /** May request compaction of the caller's own session. */
+  compactSelf: boolean;
+  /** May request compaction of another employee's session. */
+  compactOthers: boolean;
+  /** May recruit/update/fire employees through the rteam tool. */
+  manage: boolean;
+}
+
+export type EmployeePermission = keyof EmployeePermissions;
+
+export interface EmployeeToolConfig {
+  /**
+   * Extra tool names enabled on top of the settings-derived tool set.
+   * Entries may be plain (`grep`), `+name`, or `-name`; negative entries remove.
+   */
+  allow: string[];
+  /** Tool names removed after allow/extensions are applied. `-name` is accepted. */
+  deny: string[];
+  /** Tool names registered by extensions shipped in this employee profile. */
+  extensions: string[];
+}
+
+export type GenerationReason = "initial" | "compact" | "import" | "repair";
+export type GenerationStatus = "current" | "archived";
+
+export interface GenerationRecord {
+  /** 1-based generation number. */
+  index: number;
+  /** Path relative to the employee directory, always under sessions/. */
+  file: string;
+  status: GenerationStatus;
+  createdAt: string;
+  archivedAt?: string;
+  parentFile?: string | null;
+  compactionId?: string | null;
+  reason: GenerationReason;
+}
+
+export interface EmployeeGenerationState {
+  /** 1-based current generation number. */
+  current: number;
+  /** Path relative to the employee directory. Kept in sync with `current`. */
+  currentFile: string;
+  /** All generations, oldest first. */
+  generations: GenerationRecord[];
+}
+
+export interface EmployeeRuntimeState {
+  lastActiveAt?: string | null;
+  lastError?: {
+    message: string;
+    at: string;
+  } | null;
+}
+
+export interface EmployeeMetadata {
+  schemaVersion: typeof EMPLOYEE_SCHEMA_VERSION;
+  name: string;
+  description: string;
+  createdAt: string;
+  updatedAt: string;
+  active: boolean;
+  firedAt?: string | null;
+  generation: EmployeeGenerationState;
+  permissions: EmployeePermissions;
+  tools: EmployeeToolConfig;
+  runtime?: EmployeeRuntimeState;
+}
+
+export interface LoadedEmployee {
+  workspaceRoot: string;
+  companyDir: string;
+  employeeDir: string;
+  metadataPath: string;
+  settingsPath: string;
+  agentsPath: string;
+  currentGenerationPath: string;
+  metadata: EmployeeMetadata;
+  /** Parsed settings.json; an absent file is represented as {}. */
+  settings: Record<string, unknown>;
+  warnings: Diagnostic[];
+}
+
+export interface InitCompanyResult {
+  workspaceRoot: string;
+  companyDir: string;
+  metadata: CompanyMetadata;
+  /** False when an existing initialized company was returned. */
+  created: boolean;
+}
+
+export interface RecruitEmployeeInput {
+  name: string;
+  description?: string;
+  permissions?: Partial<EmployeePermissions>;
+  tools?: Partial<EmployeeToolConfig>;
+  /** Extra pi settings merged over the generated defaults. */
+  settings?: Record<string, unknown>;
+  /** Replaces the neutral generated AGENTS.md. */
+  agentsMd?: string;
+  model?: {
+    provider?: string;
+    modelId?: string;
+  };
+  skills?: SkillInstallInput[];
+}
+
+export interface SkillInstallInput {
+  /** Directory containing SKILL.md and optional supporting files. */
+  sourceDir: string;
+  /** Defaults to the source directory basename. */
+  name?: string;
+}
+
+export interface ResourceInfo {
+  name: "auth.json" | "models.json";
+  exists: boolean;
+  kind: "file" | "symlink" | "missing" | "other";
+  target?: string;
+}
+
+export interface ResourceLinkResult {
+  resource: "auth.json" | "models.json";
+  status: "symlink" | "copy" | "missing" | "skipped" | "error";
+  source: string;
+  target: string;
+  error?: string;
+}
+
+export interface RecruitEmployeeResult {
+  employee: LoadedEmployee;
+  sessionFile: string;
+  resources: ResourceLinkResult[];
+  warnings: Diagnostic[];
+}
+
+export interface UpdateEmployeeInput {
+  description?: string;
+  permissions?: Partial<EmployeePermissions>;
+  /** Each provided field replaces that field; omitted fields are unchanged. */
+  tools?: Partial<EmployeeToolConfig>;
+  /** Deep-merged over settings.json. Arrays are replaced. */
+  settings?: Record<string, unknown>;
+  /** Replaces AGENTS.md. */
+  agentsMd?: string;
+  /**
+   * Set both provider and model; `null` removes the employee-level model override.
+   * Individual fields may be null to remove one setting.
+   */
+  model?: {
+    provider?: string | null;
+    modelId?: string | null;
+  } | null;
+  skills?: {
+    install?: SkillInstallInput[];
+    remove?: string[];
+  };
+}
+
+export interface UpdateEmployeeResult {
+  employee: LoadedEmployee;
+  changed: string[];
+  cacheInvalidation: string[];
+  warnings: Diagnostic[];
+}
+
+export interface FireEmployeeInput {
+  purge?: boolean;
+  /** Must be true when purge is true. */
+  confirmPurge?: boolean;
+}
+
+export interface FireEmployeeResult {
+  name: string;
+  employeeDir: string;
+  purged: boolean;
+  active: boolean;
+  firedAt?: string;
+}
+
+export interface ToolAllowlistResult {
+  tools: string[];
+  diagnostics: Diagnostic[];
+  errors: Diagnostic[];
+  warnings: Diagnostic[];
+}
+
+export interface GenerationInspection {
+  record: GenerationRecord;
+  absolutePath: string;
+  exists: boolean;
+  size: number;
+  valid: boolean;
+  header?: SessionHeader;
+  entryCount: number;
+  compactionCount: number;
+  lastEntryTimestamp?: string;
+  error?: string;
+}
+
+export interface EmployeeListEntry {
+  name: string;
+  employee?: LoadedEmployee;
+  error?: string;
+}
+
+export interface SessionHeader {
+  type: "session";
+  version: 3;
+  id: string;
+  timestamp: string;
+  cwd: string;
+  parentSession?: string;
+}
+
+export interface SessionEntryLike {
+  type: string;
+  id?: string;
+  parentId?: string | null;
+  timestamp?: string;
+  [key: string]: unknown;
+}
+
+/** Minimal cross-process employee lock surface. Implemented in task group 3. */
+export interface EmployeeLock {
+  acquire(options?: LockAcquireOptions): Promise<LockHandle>;
+}
+
+export interface LockAcquireOptions {
+  timeoutMs?: number;
+  staleMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface LockHandle {
+  readonly employeeName: string;
+  readonly owner: LockOwner;
+  release(): Promise<void>;
+}
+
+export interface LockOwner {
+  employee: string;
+  pid: number;
+  host: string;
+  ticket: string;
+  startedAt: string;
+}
