@@ -23,7 +23,8 @@ import {
   type RpcState,
   type RpcUsage,
 } from "./rpc.js";
-import { computeToolAllowlist } from "./tools.js";
+import { computeToolAllowlist, computeTrustedToolPolicy, type TrustedToolPolicy } from "./tools.js";
+import { resolveReadOnlyTrust, resolveRpcTrust } from "./project-trust.js";
 import { readConfiguredBehavior } from "./thinking.js";
 
 export interface TaskRunnerOptions {
@@ -35,6 +36,10 @@ export interface TaskRunnerOptions {
   /** Maximum mid-task generation restarts. Defaults to 8. */
   maxRestarts?: number;
   onWait?: (elapsedMs: number) => void;
+  /** Operator profile holding `trust.json` (`--global-agent-dir`). */
+  globalAgentDir?: string;
+  /** `--no-trust-project`: force project isolation for this run. */
+  noTrustProject?: boolean;
 }
 
 export interface DelegateInput {
@@ -163,12 +168,43 @@ function allowlistFor(employee: LoadedEmployee): string[] {
   return allowlist.tools;
 }
 
+/** Report trusted-mode tool-policy warnings once per launch. */
+function reportTrustedPolicy(policy: TrustedToolPolicy): void {
+  for (const warning of policy.warnings) {
+    process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
+  }
+}
+
+/**
+ * Tool strategy for a launch.
+ *
+ * Non-trusted runs keep the historical strict `--tools` allowlist. Trusted runs use
+ * pi's deny-only `--exclude-tools` so that project extensions registering tools at
+ * runtime (unknown names) stay usable.
+ */
+function toolStrategy(
+  employee: LoadedEmployee,
+  trusted: boolean,
+): { trustedTools?: { excludeTools: string[] } } {
+  if (!trusted) return {};
+  const policy = computeTrustedToolPolicy({ employeeTools: employee.metadata.tools });
+  if (policy.errors.length > 0) {
+    throw new RteamError(
+      "INVALID_SETTINGS",
+      `Employee "${employee.metadata.name}" has an invalid tool configuration: ${policy.errors.map((entry) => entry.message).join("; ")}`,
+    );
+  }
+  reportTrustedPolicy(policy);
+  return { trustedTools: { excludeTools: policy.excludeTools } };
+}
+
 function rpcOptions(
   employee: LoadedEmployee,
   tools: string[],
   options: TaskRunnerOptions,
   ensureExtension = true,
   applyBehavior = true,
+  readOnly = false,
 ) {
   if (ensureExtension) {
     const extension = ensureRteamAgentExtension(
@@ -185,6 +221,14 @@ function rpcOptions(
       );
     }
   }
+  const trustOptions = {
+    workspaceRoot: employee.workspaceRoot,
+    ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+    ...(options.noTrustProject === undefined ? {} : { noTrustProject: options.noTrustProject }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+  } as const;
+  // `status` and other read-only paths must never load project extension code.
+  const trust = readOnly ? resolveReadOnlyTrust(trustOptions) : resolveRpcTrust(trustOptions);
   return {
     workspaceRoot: employee.workspaceRoot,
     companyDir: employee.companyDir,
@@ -193,6 +237,8 @@ function rpcOptions(
     sessionFile: employee.currentGenerationPath,
     tools,
     applyBehavior,
+    trustFlags: trust.flags,
+    ...toolStrategy(employee, trust.trusted),
     ...(options.piCommand === undefined ? {} : { piCommand: options.piCommand }),
     ...(options.env === undefined ? {} : { env: options.env }),
   } as const;
@@ -855,7 +901,7 @@ export async function getEmployeeStatus(
   let error: string | undefined;
   try {
     const tools = allowlistFor(employee);
-    rpc = new RpcProcess(rpcOptions(employee, tools, options, false, false));
+    rpc = new RpcProcess(rpcOptions(employee, tools, options, false, false, true));
     const [stateResult, statsResult] = await Promise.all([
       rpc.getState(),
       rpc.getSessionStats(),

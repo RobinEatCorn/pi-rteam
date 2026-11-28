@@ -3,6 +3,8 @@ import test from "node:test";
 import { isRteamError } from "../src/errors.js";
 import {
   computeToolAllowlist,
+  computeTrustedToolPolicy,
+  matchesToolPattern,
   mergeToolConfig,
   resolveSettingsDefaultTools,
   validateToolConfig,
@@ -100,4 +102,63 @@ test("mergeToolConfig replaces provided fields and preserves the rest", () => {
     deny: ["write"],
     extensions: ["rteam"],
   });
+});
+
+test("matchesToolPattern supports exact names and * globs", () => {
+  assert.equal(matchesToolPattern("probe_tool", "probe_tool"), true);
+  assert.equal(matchesToolPattern("probe_tool", "probe_tool_2"), false);
+  assert.equal(matchesToolPattern("probe_*", "probe_tool"), true);
+  assert.equal(matchesToolPattern("probe_*", "probe_"), true);
+  assert.equal(matchesToolPattern("probe_*", "x_probe_tool"), false);
+  assert.equal(matchesToolPattern("*", "anything"), true);
+  assert.equal(matchesToolPattern("web_*", "web_search"), true);
+  assert.equal(matchesToolPattern("a*b*c", "axxbyyc"), true);
+  assert.equal(matchesToolPattern("a.b", "aXb"), false);
+});
+
+test("trusted tool policy is deny-only and forwards exact names plus globs", () => {
+  const empty = computeTrustedToolPolicy({ employeeTools: { allow: [], deny: [], extensions: ["rteam"] } });
+  assert.deepEqual(empty.excludeTools, []);
+  assert.deepEqual(empty.warnings, []);
+  assert.equal(empty.protectedRteam, false);
+
+  const denied = computeTrustedToolPolicy({
+    employeeTools: { allow: [], deny: ["bash", "probe_*"], extensions: ["rteam"] },
+  });
+  assert.deepEqual(denied.excludeTools, ["bash", "probe_*"]);
+  assert.deepEqual(denied.warnings, []);
+
+  // `+`/`-` prefixes are accepted for compatibility and stripped.
+  const prefixed = computeTrustedToolPolicy({ employeeTools: { deny: ["-bash"], extensions: [] } });
+  assert.deepEqual(prefixed.excludeTools, ["bash"]);
+});
+
+test("trusted mode warns that tools.allow cannot act as a whitelist", () => {
+  const policy = computeTrustedToolPolicy({
+    employeeTools: { allow: ["read", "probe_tool"], deny: [], extensions: ["rteam"] },
+  });
+  assert.deepEqual(policy.excludeTools, []);
+  assert.equal(policy.warnings.length, 1);
+  assert.equal(policy.warnings[0]?.code, "trusted-allow-ignored");
+  assert.match(policy.warnings[0]?.message ?? "", /Deny-only semantics/);
+});
+
+test("trusted mode protects the required rteam tool from deny entries", () => {
+  for (const deny of [["rteam"], ["rte*"], ["*"]]) {
+    const policy = computeTrustedToolPolicy({ employeeTools: { deny, extensions: [] } });
+    assert.equal(policy.protectedRteam, true, `${deny.join(",")} must be caught`);
+    assert.deepEqual(policy.excludeTools, []);
+    assert.ok(policy.warnings.some((entry) => entry.code === "tool-rteam-protected"));
+  }
+
+  // A deny list that does not touch rteam keeps every entry.
+  const policy = computeTrustedToolPolicy({ employeeTools: { deny: ["bash", "probe_*"], extensions: [] } });
+  assert.equal(policy.protectedRteam, false);
+  assert.deepEqual(policy.excludeTools, ["bash", "probe_*"]);
+});
+
+test("trusted mode rejects malformed deny entries", () => {
+  const policy = computeTrustedToolPolicy({ employeeTools: { deny: ["a,b"], extensions: [] } });
+  assert.equal(policy.errors.length, 1);
+  assert.equal(policy.errors[0]?.code, "tool-entry-comma");
 });

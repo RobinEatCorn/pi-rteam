@@ -10,7 +10,8 @@ import { readCompactRequest, removeCompactRequest } from "./compact-request.js";
 import { getLockStatus, createEmployeeLock } from "./lock.js";
 import { buildAndCommitGeneration } from "./generation-builder.js";
 import { RpcProcess, } from "./rpc.js";
-import { computeToolAllowlist } from "./tools.js";
+import { computeToolAllowlist, computeTrustedToolPolicy } from "./tools.js";
+import { resolveReadOnlyTrust, resolveRpcTrust } from "./project-trust.js";
 import { readConfiguredBehavior } from "./thinking.js";
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 const DEFAULT_MAX_GENERATION_RESTARTS = 8;
@@ -33,7 +34,30 @@ function allowlistFor(employee) {
     }
     return allowlist.tools;
 }
-function rpcOptions(employee, tools, options, ensureExtension = true, applyBehavior = true) {
+/** Report trusted-mode tool-policy warnings once per launch. */
+function reportTrustedPolicy(policy) {
+    for (const warning of policy.warnings) {
+        process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
+    }
+}
+/**
+ * Tool strategy for a launch.
+ *
+ * Non-trusted runs keep the historical strict `--tools` allowlist. Trusted runs use
+ * pi's deny-only `--exclude-tools` so that project extensions registering tools at
+ * runtime (unknown names) stay usable.
+ */
+function toolStrategy(employee, trusted) {
+    if (!trusted)
+        return {};
+    const policy = computeTrustedToolPolicy({ employeeTools: employee.metadata.tools });
+    if (policy.errors.length > 0) {
+        throw new RteamError("INVALID_SETTINGS", `Employee "${employee.metadata.name}" has an invalid tool configuration: ${policy.errors.map((entry) => entry.message).join("; ")}`);
+    }
+    reportTrustedPolicy(policy);
+    return { trustedTools: { excludeTools: policy.excludeTools } };
+}
+function rpcOptions(employee, tools, options, ensureExtension = true, applyBehavior = true, readOnly = false) {
     if (ensureExtension) {
         const extension = ensureRteamAgentExtension(agentExtensionIdentity(employee.workspaceRoot, employee.metadata.name));
         if (extension.skippedCustom) {
@@ -44,6 +68,14 @@ function rpcOptions(employee, tools, options, ensureExtension = true, applyBehav
             process.stderr.write(`rteam: warning: custom extension left untouched at ${extension.path}${detail}\n`);
         }
     }
+    const trustOptions = {
+        workspaceRoot: employee.workspaceRoot,
+        ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+        ...(options.noTrustProject === undefined ? {} : { noTrustProject: options.noTrustProject }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+    };
+    // `status` and other read-only paths must never load project extension code.
+    const trust = readOnly ? resolveReadOnlyTrust(trustOptions) : resolveRpcTrust(trustOptions);
     return {
         workspaceRoot: employee.workspaceRoot,
         companyDir: employee.companyDir,
@@ -52,6 +84,8 @@ function rpcOptions(employee, tools, options, ensureExtension = true, applyBehav
         sessionFile: employee.currentGenerationPath,
         tools,
         applyBehavior,
+        trustFlags: trust.flags,
+        ...toolStrategy(employee, trust.trusted),
         ...(options.piCommand === undefined ? {} : { piCommand: options.piCommand }),
         ...(options.env === undefined ? {} : { env: options.env }),
     };
@@ -615,7 +649,7 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
     let error;
     try {
         const tools = allowlistFor(employee);
-        rpc = new RpcProcess(rpcOptions(employee, tools, options, false, false));
+        rpc = new RpcProcess(rpcOptions(employee, tools, options, false, false, true));
         const [stateResult, statsResult] = await Promise.all([
             rpc.getState(),
             rpc.getSessionStats(),

@@ -40,6 +40,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDir, isPlainObject, relativeInside, writeJsonAtomicSync } from "./fs-utils.js";
 import type { Diagnostic } from "./types.js";
+import { TRUST_FILE_NAME, globalTrustPath } from "./project-trust.js";
 
 // ---------------------------------------------------------------------------
 // Public constants
@@ -208,6 +209,17 @@ const GENERATED_ENTRIES = new Set([
   "themes",
   "meta.json",
 ]);
+
+/**
+ * Top-level entries pi owns inside the overlay and rteam must never delete:
+ *
+ * - `bin/` holds the fd/ripgrep binaries pi downloads into `<agentDir>/bin`. Deleting
+ *   it made every fresh overlay re-download them; keeping it makes the overlay a
+ *   per-employee cache. An employee that ships its own `bin/` is still linked.
+ * - `trust.json` is a symlink to the operator's global trust store (see
+ *   `syncTrustStore`), so `/trust` persists operator-wide instead of per overlay.
+ */
+const PRESERVED_ENTRIES = new Set<string>(["bin", TRUST_FILE_NAME]);
 
 interface TopLevelEntry {
   name: string;
@@ -711,8 +723,11 @@ export function buildPresentationOverlay(
 
   // 1. Employee resources: every top-level entry except the generated ones is linked.
   //    `settings.json`, `keybindings.json`, `themes/`, and `meta.json` are generated below.
-  const expected = new Set<string>(GENERATED_ENTRIES);
+  const expected = new Set<string>([...GENERATED_ENTRIES, ...PRESERVED_ENTRIES]);
   for (const entry of listEmployeeTopLevel(employee.employeeDir)) {
+    // The operator's global trust store is authoritative; an employee-local
+    // trust.json must never shadow it.
+    if (entry.name === TRUST_FILE_NAME) continue;
     const target = join(employee.employeeDir, entry.name);
     const path = join(overlayDir, entry.name);
     if (entry.kind === "dir") {
@@ -778,6 +793,7 @@ export function buildPresentationOverlay(
     }
 
     warnings.push(...syncThemes({ overlayDir, employeeDir: employee.employeeDir, global, ops: linkOps }));
+    warnings.push(...syncTrustStore({ overlayDir, globalAgentDir: global.sourceAgentDir, platform }));
 
     const meta = readMeta(join(overlayDir, "meta.json"));
     const nextMeta: PresentationOverlayMeta = {
@@ -797,7 +813,11 @@ export function buildPresentationOverlay(
     return off(true);
   }
 
-  // 3. Drop stale top-level entries: only this build's links plus generated files stay.
+  // 3. A preserved `bin` may be a dangling link (the employee deleted its own bin).
+  //    Remove it so pi recreates a real directory and its fd/rg cache works again.
+  pruneDanglingBin(overlayDir);
+
+  // 4. Drop stale top-level entries: only this build's links plus generated files stay.
   cleanupStaleTopLevel(overlayDir, expected);
 
   return {
@@ -907,6 +927,94 @@ function linkFile(input: {
   }
 }
 
+/**
+ * Make `<overlay>/trust.json` a symlink to the operator's global trust store.
+ *
+ * pi's `/trust` calls `ProjectTrustStore(agentDir).setMany()`, which writes the
+ * overlay's `trust.json` with a plain `writeFileSync` — that follows a symlink and
+ * leaves the link in place (verified against pi 1.7.0). So the operator's decision
+ * lands in `<globalAgentDir>/trust.json` once and every employee inherits it.
+ *
+ * A leftover regular `trust.json` in the overlay (older rteam, or an employee file)
+ * is not authoritative and is replaced. If symlinking is unavailable, the global
+ * file is copied so this run still inherits the decision, and a warning records that
+ * `/trust` will not persist.
+ */
+function syncTrustStore(input: {
+  overlayDir: string;
+  globalAgentDir: string;
+  platform: NodeJS.Platform;
+}): Diagnostic[] {
+  const warnings: Diagnostic[] = [];
+  const linkPath = join(input.overlayDir, TRUST_FILE_NAME);
+  const globalPath = globalTrustPath(input.globalAgentDir);
+
+  if (resolve(globalPath) === resolve(linkPath)) return warnings;
+
+  let alreadyLinked = false;
+  if (entryExists(linkPath)) {
+    try {
+      alreadyLinked = lstatSync(linkPath).isSymbolicLink() &&
+        resolve(readlinkSync(linkPath)) === resolve(globalPath);
+    } catch {
+      alreadyLinked = false;
+    }
+  }
+  if (alreadyLinked) return warnings;
+
+  // A legacy overlay-local / employee copy may hold decisions; the global store wins.
+  if (entryExists(linkPath)) {
+    let legacyDecisions = 0;
+    try {
+      if (lstatSync(linkPath).isSymbolicLink()) {
+        legacyDecisions = 0;
+      } else {
+        const parsed = JSON.parse(readFileSync(linkPath, "utf8")) as unknown;
+        if (isPlainObject(parsed)) legacyDecisions = Object.keys(parsed).length;
+      }
+    } catch {
+      legacyDecisions = 0;
+    }
+    if (legacyDecisions > 0) {
+      warnings.push(
+        warning(
+          "presentation-trust-ignored",
+          `Ignoring ${linkPath}: project trust is decided by the operator's global ${globalPath}`,
+        ),
+      );
+    }
+    removeStaleEntry(linkPath);
+  }
+
+  try {
+    // A file symlink (pi writes through it with writeFileSync; no rename).
+    symlinkSync(globalPath, linkPath, "file");
+    return warnings;
+  } catch (error) {
+    // Symlinks need extra privileges on Windows; a copy still inherits the decision.
+    let inherited = false;
+    if (existsSync(globalPath)) {
+      try {
+        copyFileSync(globalPath, linkPath);
+        inherited = true;
+      } catch {
+        inherited = false;
+      }
+    }
+    warnings.push(
+      warning(
+        "presentation-trust-unlinked",
+        `Cannot symlink ${globalPath} to ${linkPath} (${messageOf(error)}); ${
+          inherited
+            ? "the current trust decisions were copied, but /trust will not persist globally"
+            : "project trust decisions will not be inherited or persisted"
+        }`,
+      ),
+    );
+    return warnings;
+  }
+}
+
 function syncThemes(input: {
   overlayDir: string;
   employeeDir: string;
@@ -988,6 +1096,27 @@ function readDirNames(dir: string): string[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * Drop `<overlay>/bin` when it is a symlink to a deleted employee directory.
+ * A dangling link would make pi's fd/ripgrep installer fail (`EEXIST`/`ENOENT`).
+ */
+function pruneDanglingBin(overlayDir: string): void {
+  const path = join(overlayDir, "bin");
+  let isLink = false;
+  try {
+    isLink = lstatSync(path).isSymbolicLink();
+  } catch {
+    return;
+  }
+  if (!isLink) return;
+  try {
+    if (statSync(path).isDirectory()) return;
+  } catch {
+    // Dangling: the target is gone.
+  }
+  removeStaleEntry(path);
 }
 
 function cleanupStaleTopLevel(overlayDir: string, expected: ReadonlySet<string>): void {

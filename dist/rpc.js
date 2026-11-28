@@ -101,18 +101,25 @@ export class RpcProcess {
         const [command, ...prefixArgs] = piCommand;
         if (!command)
             throw new RteamError("RPC_SPAWN_FAILED", "pi command is empty");
+        const trustFlags = [...(options.trustFlags ?? ["-na"])];
         const args = [
             ...prefixArgs,
             "--mode",
             "rpc",
-            "-na",
+            ...trustFlags,
             "--agent-dir",
             this.employeeDir,
             "--session",
             this.sessionFile,
-            "--tools",
-            options.tools.join(","),
         ];
+        if (options.trustedTools === undefined) {
+            args.push("--tools", options.tools.join(","));
+        }
+        else if (options.trustedTools.excludeTools.length > 0) {
+            // Trusted project mode: no static allowlist (it would hide project tools),
+            // deny-only via pi's glob-capable --exclude-tools.
+            args.push("--exclude-tools", options.trustedTools.excludeTools.join(","));
+        }
         const env = {
             ...process.env,
             ...options.env,

@@ -514,6 +514,19 @@ function parsePositiveInteger(value: string | undefined, fallback: number, label
   return number;
 }
 
+/** Trust-related runner options shared by the RPC commands. */
+function trustRunnerOptions(parsed: { values: Record<string, unknown> }): {
+  globalAgentDir?: string;
+  noTrustProject?: boolean;
+} {
+  const globalAgentDir = getString(parsed.values, "global-agent-dir");
+  const noTrustProject = parsed.values["no-trust-project"] === true;
+  return {
+    ...(globalAgentDir === undefined ? {} : { globalAgentDir: resolve(globalAgentDir) }),
+    ...(noTrustProject ? { noTrustProject: true } : {}),
+  };
+}
+
 /** Parse an optional positive integer; `undefined` stays `undefined`. */
 function parseOptionalPositiveInteger(value: string | undefined, label: string): number | undefined {
   if (value === undefined) return undefined;
@@ -556,6 +569,8 @@ Options:
   --timeout <seconds>      Run timeout (default: 600)
   --lock-timeout <seconds> Maximum time to wait for the employee lock
   --max-generations <n>    Maximum automatic generation restarts (default: 8)
+  --global-agent-dir <dir> Operator profile: project trust source (default: ~/.pi/agent)
+  --no-trust-project       Never load the workspace .pi resources, even when trusted
   --json`;
 
 async function runDelegate(args: string[]): Promise<number> {
@@ -568,6 +583,8 @@ async function runDelegate(args: string[]): Promise<number> {
       timeout: { type: "string" },
       "lock-timeout": { type: "string" },
       "max-generations": { type: "string" },
+      "global-agent-dir": { type: "string" },
+      "no-trust-project": { type: "boolean" },
     },
     DELEGATE_USAGE,
   );
@@ -588,6 +605,7 @@ async function runDelegate(args: string[]): Promise<number> {
   );
   const from = getString(parsed.values, "from") ?? "human";
   const expectedOutput = getString(parsed.values, "expected");
+  const trust = trustRunnerOptions(parsed);
   const root = companyRootFromCwd();
   const results: Array<{ target: string; result?: DelegateResult; error?: string }> = [];
   let failed = false;
@@ -605,6 +623,7 @@ async function runDelegate(args: string[]): Promise<number> {
         {
           timeoutMs,
           maxRestarts,
+          ...trust,
           ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
           onWait: lockWaitNotice(target),
         },
@@ -633,6 +652,8 @@ Options:
   --generation <n>         1-based generation to read (default: current generation)
   --concurrency <n>        Parallel consultations (default: 4)
   --timeout <seconds>      Run timeout per target (default: 600)
+  --global-agent-dir <dir> Operator profile: project trust source (default: ~/.pi/agent)
+  --no-trust-project       Never load the workspace .pi resources, even when trusted
   --json`;
 
 async function runConsult(args: string[]): Promise<number> {
@@ -644,6 +665,8 @@ async function runConsult(args: string[]): Promise<number> {
       generation: { type: "string" },
       concurrency: { type: "string" },
       timeout: { type: "string" },
+      "global-agent-dir": { type: "string" },
+      "no-trust-project": { type: "boolean" },
     },
     CONSULT_USAGE,
   );
@@ -661,12 +684,13 @@ async function runConsult(args: string[]): Promise<number> {
   const timeoutMs = parseTimeoutSeconds(getString(parsed.values, "timeout"));
   const from = getString(parsed.values, "from") ?? "human";
   const generation = parseOptionalPositiveInteger(getString(parsed.values, "generation"), "Generation");
+  const trust = trustRunnerOptions(parsed);
   const root = companyRootFromCwd();
   const results: ConsultManyResult[] = await consultMany(
     root,
     targets,
     { question, from, ...(generation === undefined ? {} : { generation }) },
-    { timeoutMs, concurrency },
+    { timeoutMs, concurrency, ...trust },
   );
   let failed = false;
   for (const entry of results) {
@@ -688,6 +712,8 @@ const COMPACT_USAGE = `Usage: rteam compact <name> [options]
 Options:
   --timeout <seconds>      Compaction timeout (default: 600)
   --lock-timeout <seconds> Maximum time to wait for the employee lock
+  --global-agent-dir <dir> Operator profile: project trust source (default: ~/.pi/agent)
+  --no-trust-project       Never load the workspace .pi resources, even when trusted
   --json`;
 
 async function runCompact(args: string[]): Promise<number> {
@@ -696,6 +722,8 @@ async function runCompact(args: string[]): Promise<number> {
     {
       timeout: { type: "string" },
       "lock-timeout": { type: "string" },
+      "global-agent-dir": { type: "string" },
+      "no-trust-project": { type: "boolean" },
     },
     COMPACT_USAGE,
   );
@@ -709,6 +737,7 @@ async function runCompact(args: string[]): Promise<number> {
   const lockTimeoutMs = parseTimeoutSeconds(getString(parsed.values, "lock-timeout"), 0);
   const result = await compactEmployee(companyRootFromCwd(), name, {
     timeoutMs,
+    ...trustRunnerOptions(parsed),
     ...(lockTimeoutMs > 0 ? { lockTimeoutMs } : {}),
     onWait: lockWaitNotice(name),
   });
@@ -728,8 +757,10 @@ const CHAT_USAGE = `Usage: rteam chat <name> [options]
 
 Options:
   --max-restarts <n>         Maximum automatic generation restarts (default: 8)
-  --global-agent-dir <dir>   Operator presentation/credential source (default: ~/.pi/agent)
+  --global-agent-dir <dir>   Operator profile: presentation, credentials, project trust
+                             (default: ~/.pi/agent)
   --no-user-settings         Disable operator presentation inheritance for this chat
+  --no-trust-project         Never load the workspace .pi resources, even when trusted
   --json                     Print a summary after the TUI exits`;
 
 async function runChat(args: string[]): Promise<number> {
@@ -739,6 +770,7 @@ async function runChat(args: string[]): Promise<number> {
       "max-restarts": { type: "string" },
       "global-agent-dir": { type: "string" },
       "no-user-settings": { type: "boolean" },
+      "no-trust-project": { type: "boolean" },
     },
     CHAT_USAGE,
   );
@@ -760,11 +792,13 @@ async function runChat(args: string[]): Promise<number> {
   const maxRestarts = parseRestartLimit(getString(parsed.values, "max-restarts"), 8);
   const globalAgentDir = getString(parsed.values, "global-agent-dir");
   const noUserSettings = parsed.values["no-user-settings"] === true;
+  const noTrustProject = parsed.values["no-trust-project"] === true;
   const result = await chatEmployee(companyRootFromCwd(), name, {
     maxRestarts,
     onWait: lockWaitNotice(name),
     ...(globalAgentDir === undefined ? {} : { globalAgentDir: resolve(globalAgentDir) }),
     ...(noUserSettings ? { inheritUserSettings: false } : {}),
+    ...(noTrustProject ? { noTrustProject: true } : {}),
   });
   if (parsed.values.json) {
     printJson(result);

@@ -10,6 +10,10 @@ export interface TaskRunnerOptions {
     /** Maximum mid-task generation restarts. Defaults to 8. */
     maxRestarts?: number;
     onWait?: (elapsedMs: number) => void;
+    /** Operator profile holding `trust.json` (`--global-agent-dir`). */
+    globalAgentDir?: string;
+    /** `--no-trust-project`: force project isolation for this run. */
+    noTrustProject?: boolean;
 }
 export interface DelegateInput {
     task: string;

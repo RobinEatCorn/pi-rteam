@@ -184,4 +184,45 @@ export function computeToolAllowlist(input) {
         warnings: diagnostics.filter((entry) => entry.severity === "warning"),
     };
 }
+/** Match a pi tool name against a deny entry (exact, or `*` glob). */
+export function matchesToolPattern(pattern, name) {
+    if (!pattern.includes("*"))
+        return pattern === name;
+    const source = pattern
+        .split("*")
+        .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join(".*");
+    return new RegExp(`^${source}$`).test(name);
+}
+export function computeTrustedToolPolicy(input) {
+    const diagnostics = [];
+    const employeeTools = {
+        allow: input.employeeTools?.allow ?? [],
+        deny: input.employeeTools?.deny ?? [],
+        extensions: input.employeeTools?.extensions ?? [],
+    };
+    const allow = readEntries(employeeTools.allow, "tools.allow", diagnostics);
+    const deny = readEntries(employeeTools.deny, "tools.deny", diagnostics);
+    if (allow.length > 0) {
+        diagnostics.push(diagnostic("warning", "trusted-allow-ignored", `Project trust is enabled, so tools.allow (${allow.join(", ")}) cannot act as a whitelist: pi's --tools hard filter would hide dynamically registered project tools. Deny-only semantics apply; use tools.deny (exact names or * globs) instead`, "tools.allow"));
+    }
+    let protectedRteam = false;
+    const excludeTools = [];
+    for (const entry of deny) {
+        const name = entry.startsWith("+") || entry.startsWith("-") ? entry.slice(1) : entry;
+        if (matchesToolPattern(name, RTEAM_TOOL_NAME)) {
+            protectedRteam = true;
+            diagnostics.push(diagnostic("warning", "tool-rteam-protected", `Deny entry "${entry}" would remove the required "${RTEAM_TOOL_NAME}" tool; it is ignored in trusted project mode`, "tools.deny"));
+            continue;
+        }
+        excludeTools.push(name);
+    }
+    return {
+        excludeTools,
+        protectedRteam,
+        diagnostics,
+        errors: diagnostics.filter((entry) => entry.severity === "error"),
+        warnings: diagnostics.filter((entry) => entry.severity === "warning"),
+    };
+}
 //# sourceMappingURL=tools.js.map

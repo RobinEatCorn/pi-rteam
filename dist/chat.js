@@ -10,7 +10,8 @@ import { createEmployeeLock } from "./lock.js";
 import { buildGenerationFromCompaction, commitGeneration, } from "./generation-builder.js";
 import { handoffPath, readHandoff, removeHandoff } from "./handoff.js";
 import { readConfiguredBehavior } from "./thinking.js";
-import { computeToolAllowlist } from "./tools.js";
+import { computeToolAllowlist, computeTrustedToolPolicy } from "./tools.js";
+import { resolveChatTrust, resolveGlobalAgentDir, resolveRpcTrust } from "./project-trust.js";
 import { PRESENTATION_RESOURCE_MODE, buildPresentationOverlay, loadGlobalPresentation, resolvePresentationSource, } from "./chat-presentation.js";
 function allowlistFor(employee) {
     const result = computeToolAllowlist({
@@ -106,6 +107,44 @@ function resolveChatPresentation(employee, options) {
     }
     return offPresentation(employee);
 }
+/**
+ * Trust flags and tool strategy for the TUI launch.
+ *
+ * Project trust is inherited from the operator's global `trust.json`. In overlay
+ * mode, pi's native `/trust` persists through the overlay's symlink to the global
+ * store. `off`/`fallback` modes have no overlay trust bridge, so they use the RPC
+ * policy: trusted -> `-a`, untrusted/unknown -> `-na` (never write employee-local
+ * trust state).
+ */
+function resolveChatLaunchPolicy(employee, options, presentation) {
+    const env = { ...process.env, ...options.env };
+    const globalAgentDir = resolveGlobalAgentDir({
+        ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+        env,
+    });
+    const trustOptions = {
+        workspaceRoot: employee.workspaceRoot,
+        globalAgentDir,
+        ...(options.noTrustProject === undefined ? {} : { noTrustProject: options.noTrustProject }),
+        env,
+    };
+    const overlay = presentation.summary.mode === "overlay";
+    const trust = overlay ? resolveChatTrust(trustOptions) : resolveRpcTrust(trustOptions);
+    if (!trust.trusted)
+        return { flags: trust.flags, trusted: false };
+    const policy = computeTrustedToolPolicy({ employeeTools: employee.metadata.tools });
+    if (policy.errors.length > 0) {
+        throw new RteamError("INVALID_SETTINGS", `Employee "${employee.metadata.name}" has an invalid tool configuration: ${policy.errors.map((entry) => entry.message).join("; ")}`);
+    }
+    for (const warning of policy.warnings) {
+        process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
+    }
+    return {
+        flags: trust.flags,
+        trusted: true,
+        trustedTools: { excludeTools: policy.excludeTools },
+    };
+}
 function runTui(employee, tools, options, presentation, initialPrompt) {
     const piCommand = options.piCommand ??
         (process.env.RTEAM_PI_BIN ? [process.env.RTEAM_PI_BIN] : ["pi"]);
@@ -115,18 +154,24 @@ function runTui(employee, tools, options, presentation, initialPrompt) {
     }
     const session = employee.currentGenerationPath;
     const agentDir = presentation.summary.agentDir;
+    const policy = resolveChatLaunchPolicy(employee, options, presentation);
     const args = [
         ...prefixArgs,
-        "-na",
+        ...policy.flags,
         "--agent-dir",
         agentDir,
         "--session",
         session,
-        "--tools",
-        tools.join(","),
-        ...presentation.extraFlags,
-        ...(initialPrompt === undefined ? [] : ["--", initialPrompt]),
     ];
+    if (policy.trustedTools === undefined) {
+        args.push("--tools", tools.join(","));
+    }
+    else if (policy.trustedTools.excludeTools.length > 0) {
+        args.push("--exclude-tools", policy.trustedTools.excludeTools.join(","));
+    }
+    args.push(...presentation.extraFlags);
+    if (initialPrompt !== undefined)
+        args.push("--", initialPrompt);
     const env = {
         ...process.env,
         ...options.env,

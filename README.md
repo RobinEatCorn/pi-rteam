@@ -383,6 +383,11 @@ rteam status [name] [options]
 --json
 ```
 
+`delegate`, `consult`, and `compact` also accept `--global-agent-dir <dir>` (where
+the operator's `trust.json` lives) and `--no-trust-project` (force the isolated
+`-na` launch). See [Project trust](#project-trust) for the rules and the security
+implications.
+
 Delegation is synchronous. Multiple targets run serially by default. The target
 gets a user message containing the caller, task, expected output, and a request
 for a concise final report. The caller receives the final assistant text, usage,
@@ -452,8 +457,10 @@ when the recent-history setting is larger than the session; adjust
 
 ```text
 --max-restarts <n>            default 8
---global-agent-dir <dir>      operator presentation/credential source (default: ~/.pi/agent)
+--global-agent-dir <dir>      operator profile: presentation, credentials, trust
+                              (default: ~/.pi/agent)
 --no-user-settings            disable operator presentation inheritance
+--no-trust-project            never load the workspace .pi resources, even if trusted
 --json                        print a summary after the TUI exits
 ```
 
@@ -724,14 +731,16 @@ Every rteam-managed pi launch uses:
 
 ```text
 pi --mode rpc \
-  -na \
+  <-a | -na> \
   --agent-dir <employeeDir> \
   --session <current-generation-file> \
-  --tools <computed-allowlist>
+  --tools <computed-allowlist>     # non-trusted runs only
+  --exclude-tools <deny list>      # trusted runs only
 ```
 
 The TUI uses the same arguments without `--mode rpc`. The process cwd is the
-workspace root.
+workspace root. See [Project trust](#project-trust) for when `-a` versus `-na`
+is used and why trusted runs switch from `--tools` to `--exclude-tools`.
 
 There is one Phase 3 exception: when the operator has display preferences to
 inherit, `rteam chat` replaces `--agent-dir <employeeDir>` with a stable shadow
@@ -740,7 +749,9 @@ inherit, `rteam chat` replaces `--agent-dir <employeeDir>` with a stable shadow
 `--agent-dir <employeeDir>`.
 
 - `-na` / `--no-approve` prevents workspace `.pi` extensions, settings, and
-  skills from being trusted or loaded.
+  skills from being trusted or loaded. It is used for every RPC run unless the
+  operator trusted the workspace, for `rteam status` always, and for `rteam chat
+  --no-trust-project`.
 - The employee's own `extensions/`, `skills/`, `settings.json`, and `AGENTS.md`
   load from its `agentDir` (directly for RPC, through links for chat).
 - The workspace root `AGENTS.md` **is still loaded** as project context. This is
@@ -755,6 +766,77 @@ inherit, `rteam chat` replaces `--agent-dir <employeeDir>` with a stable shadow
   warning.
 - The employee's generated `extensions/rteam-agent.ts` is a thin wrapper carrying
   static identity constants. The model cannot supply its own caller identity.
+
+### Project trust
+
+The **operator's global trust store is authoritative**, and every employee
+inherits it. rteam reads `<global-agent-dir>/trust.json` (the same file pi writes
+when you answer `/trust`) and matches the workspace path or one of its ancestors,
+exactly like pi's own lookup. `--global-agent-dir` > `RTEAM_GLOBAL_AGENT_DIR` >
+`~/.pi/agent`.
+
+| Operator trust for this workspace | `rteam chat` | RPC (`delegate`/`consult`/`compact`) | `rteam status` |
+|---|---|---|---|
+| trusted (`true`) | `-a` — project `.pi` settings/packages/extensions load | `-a` | `-na` (always isolated) |
+| untrusted (`false`) | no trust flag, so pi shows its native `/trust` prompt | `-na` | `-na` |
+| no entry / broken store | no trust flag (same as untrusted) | `-na` | `-na` |
+| `--no-trust-project` | `-na` | `-na` | `-na` |
+
+`rteam chat --no-user-settings` (and any overlay fallback) has no overlay
+`trust.json` bridge, so it cannot persist a new `/trust` answer into the employee
+profile. Trusted projects still pass `-a`; untrusted/unknown runs pass `-na`.
+
+**`/trust` bridges to the operator's store.** Each chat overlay gets
+`trust.json` as a symlink to `<global-agent-dir>/trust.json`. pi's `/trust` writes
+that file with a plain write (it does not rename), so the link survives and the
+decision lands in the operator's store — the next chat and every other employee
+inherit it. A `trust.json` inside an employee profile is ignored (the global store
+wins) and a legacy overlay-local file is replaced with a warning.
+
+Two consequences worth knowing:
+
+- **Trust means arbitrary project code.** With `-a`, pi loads the workspace
+  `.pi/settings.json` `packages`, `extensions`, `skills`, `prompts`, `themes`, and
+  system-prompt files inside the employee's pi process. A project extension is
+  ordinary TypeScript that can read credentials, sessions, and the filesystem and
+  can run commands. Only trust workspaces you would run with `pi` directly;
+  `--no-trust-project` is the per-invocation escape hatch.
+- **`rteam status` never trusts the project**, even when you do: a read-only
+  status check must not execute project extension code.
+
+Trust inheritance requires the overlay, so `rteam chat --no-user-settings` (and
+the fallback when the overlay cannot be built) keeps the isolated `-na` launch —
+the employee profile is never written with trust state.
+
+#### Trusted runs use dynamic tools
+
+When a run is trusted, rteam does **not** pass `--tools`. A static allowlist is a
+registry-level filter in pi: tools that a project extension registers at runtime
+(an arbitrary plugin's `web_search`, `deploy`, ...) would be invisible and could
+never be activated. Instead:
+
+- `employee.tools.deny` is forwarded as `--exclude-tools`, which accepts exact
+  names **and** `*` globs (`probe_*`, `web_*`). Deny is the only tool boundary in
+  trusted mode.
+- `employee.tools.allow` cannot act as a whitelist there. rteam prints a
+  `trusted-allow-ignored` warning and uses deny-only semantics; use
+  `--tool-deny <name-or-glob>` instead.
+- The `rteam` tool is mandatory: deny entries that would remove it (including
+  `*`) are dropped with a `tool-rteam-protected` warning.
+- The employee's `settings.defaultTools` still applies, so a new employee keeps
+  `read,bash,edit,write,codemode` while project tools are added on top.
+
+Non-trusted runs are unchanged: the strict `--tools` allowlist is the whole tool
+set, and unknown project tools are unreachable.
+
+#### fd / ripgrep cache
+
+pi downloads `fd` and `ripgrep` into `<agentDir>/bin`. Chat overlays are rebuilt on
+every launch, so rteam preserves `<overlay>/bin` instead of deleting it: the first
+chat in an overlay downloads the binaries, later chats reuse them. If an employee
+profile ships its own `bin/`, the overlay links to it (and the link is dropped when
+the employee directory disappears). `fire --purge` removes the overlay, so the next
+recruited employee downloads once again; delete `<overlay>/bin` to force a refresh.
 
 ### Chat presentation inheritance
 
@@ -1056,7 +1138,9 @@ The acceptance checklist is [`docs/acceptance.md`](docs/acceptance.md). It cover
 - build, test, and PATH/executable checks;
 - Phase 3 chat presentation inheritance;
 - Phase 4 employee model/thinking configuration (see §9 of the checklist and
-  [`plan/rteam-phase-4-report.md`](plan/rteam-phase-4-report.md)).
+  [`plan/rteam-phase-4-report.md`](plan/rteam-phase-4-report.md));
+- consult by generation (§11), codemode defaults (§10), and project trust /
+  dynamic tools / fd-rg cache (§12 + `plan/rteam-project-trust-tools-cache-report.md`).
 
 The deterministic command is:
 
@@ -1134,6 +1218,23 @@ contain the design rationale.
   changes made in a chat TUI live in the overlay (and the session) and are
   regenerated from the operator/employee settings on the next chat. Only
   `--no-user-settings` writes the employee `settings.json`.
+- **Project trust is inherited, and it is powerful.** With the operator's trust
+  entry set, every employee's chat/RPC loads the workspace `.pi` packages and
+  extensions, which run arbitrary code inside the employee's pi process. Status
+  stays isolated; `--no-trust-project` opts a single run out. A broken operator
+  `trust.json` is treated as "unknown" (isolated), never as trusted.
+- **Concurrent `/trust` writes can lose an update.** pi locks `<agentDir>/trust.json.lock`;
+  different chat overlays symlink to the same global file but use different lock
+  paths, so two simultaneous `/trust` answers can overwrite each other
+  (last-file-write wins). rteam does not serialize `/trust`; re-check the store
+  after answering trust in parallel chats.
+- **Trusted runs lose the static tool whitelist.** `--tools` is replaced by
+  `--exclude-tools`, so project-registered tools are available and `tools.allow`
+  becomes advisory (warning). Deny — exact or `*` glob — is the only tool
+  boundary there.
+- **fd/rg cache is per overlay and never version-checked.** `<overlay>/bin` is
+  preserved across rebuilds; delete it to force a fresh download. `fire --purge`
+  removes it with the overlay.
 - **Codemode is on for new employees only.** Employees recruited earlier keep
   their 4-tool `defaultTools`; there is no migration. `--tool-deny codemode`
   hides it but leaves `settings.defaultTools` unchanged, so `show` prints a

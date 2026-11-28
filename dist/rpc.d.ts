@@ -126,6 +126,20 @@ export interface RpcProcessOptions {
      * Defaults to true.
      */
     applyBehavior?: boolean;
+    /**
+     * Trust flag(s) for pi (`["-a"]`, `["-na"]`, or `[]`). Provided by
+     * `resolveRpcTrust` / `resolveReadOnlyTrust` in `project-trust.ts`.
+     * Defaults to `["-na"]` (isolated) when omitted.
+     */
+    trustFlags?: readonly string[];
+    /**
+     * Trusted project mode: skip the static `--tools` allowlist and forward these
+     * deny entries as `--exclude-tools` instead, so project extensions that register
+     * tools at runtime stay usable.
+     */
+    trustedTools?: {
+        excludeTools: readonly string[];
+    };
     commandTimeoutMs?: number;
     onStderr?: (chunk: string) => void;
     onEvent?: (event: RpcEventRecord) => void;

@@ -8,6 +8,8 @@ export interface ChatOptions {
     globalAgentDir?: string;
     /** When false, chat keeps the employee profile exactly as before (`--no-user-settings`). */
     inheritUserSettings?: boolean;
+    /** `--no-trust-project`: force project isolation even if the operator trusts it. */
+    noTrustProject?: boolean;
 }
 /** How chat presents the TUI, reported in `--json`. */
 export interface ChatPresentationSummary {

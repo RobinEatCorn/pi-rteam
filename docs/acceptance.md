@@ -718,7 +718,7 @@ npm run acceptance
 | Command | Result | Notes |
 |---|---|---|
 | `npm run typecheck` | ✅ | no diagnostics |
-| `npx tsx --test test/*.test.ts` | ✅ 161/161 | +10 over the codemode baseline of 151 (runtime 6, CLI 3, agent tool 1) |
+| `npx tsx --test test/*.test.ts` | ✅ 161/161 (Phase 5 baseline) | consult-generation suite; see §12 for the current total |
 | `npm run compile` | ✅ | `dist/**` regenerated |
 | `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
 | `npm run acceptance` | ✅ PASS | fake-pi end-to-end suite |
@@ -778,3 +778,100 @@ Covered by the suite:
 Boundaries: reading an old generation can surface context that compaction
 removed; the existing `consult` permission is the only gate. Multi-target
 `--generation N` is per-target, not all-or-nothing.
+
+## 12. Project trust, dynamic tools, and the fd/rg cache
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-project-trust-tools-cache.md`. Probe evidence:
+> `plan/rteam-project-trust-tools-cache-probe-report.md`. Report:
+> `plan/rteam-project-trust-tools-cache-report.md`.
+
+Scope: the operator's global `trust.json` is authoritative and inherited by every
+employee; trusted runs load the workspace `.pi` resources and use pi's dynamic
+tool model (no `--tools`, deny-only `--exclude-tools`); `rteam status` never
+trusts the project; chat overlays preserve `bin/` (fd/ripgrep cache) and symlink
+`trust.json` to the operator store.
+
+### 12.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 182/182 | +21 over the consult-generation baseline of 161 |
+| `npm run compile` | ✅ | `dist/**` regenerated |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end suite |
+
+Covered by the suite:
+
+- `test/project-trust.test.ts` (7 tests): `--global-agent-dir` > `RTEAM_GLOBAL_AGENT_DIR`
+  > `~/.pi/agent` (and never `PI_CODING_AGENT_DIR`); nearest-ancestor matching with
+  canonical paths (symlinked/trailing-slash workspaces); `true`/`false`/unknown;
+  missing, malformed, non-object, and non-boolean stores fall back to `unknown`
+  (never trusted); BOM tolerated; chat flags (`-a`, none, `-na` with
+  `--no-trust-project`); RPC flags (`-a`/`-na`); `status` always `-na` even when
+  trusted.
+- `test/tools.test.ts` (+5 tests): `matchesToolPattern` exact/glob semantics;
+  trusted policy forwards exact names and globs to `--exclude-tools`; a non-empty
+  `tools.allow` produces `trusted-allow-ignored` (deny-only); deny entries that
+  match `rteam` (`rteam`, `rte*`, `*`) are dropped with `tool-rteam-protected`;
+  malformed deny entries are still errors.
+- `test/trust-launch.test.ts` (9 tests), using fake-pi argv capture:
+  - `delegate` with an operator trust entry passes `-a`, omits `--tools`, and sends
+    `--exclude-tools probe_*` for `employee.tools.deny`;
+  - unknown/untrusted and `--no-trust-project` pass `-na` plus the strict
+    `--tools` allowlist; `consult` follows the same policy;
+  - `getEmployeeStatus` passes `-na` and `--tools` even when the operator trusts
+    the workspace;
+  - overlay chat passes `-a` when trusted (no `--tools`), **no** trust flag when
+    unknown (so pi's `/trust` can run), and `-na` with `--no-trust-project`;
+  - `chat --no-user-settings` / off/fallback has no trust bridge: trusted still
+    passes `-a` with dynamic tools, untrusted passes `-na` (no employee-local
+    trust write);
+  - the overlay's `trust.json` is a symlink to `<global-agent-dir>/trust.json`,
+    survives rebuilds, and ignores an employee-local `trust.json`;
+  - `<overlay>/bin/{fd,rg}` survives a rebuild; an employee `bin/` is linked; a
+    deleted employee `bin/` leaves no dangling link; a symlinked employee `bin` is
+    followed;
+  - `fire --purge` removes the overlay root (including `bin/`);
+  - a broken operator `trust.json` still launches, isolated.
+
+### 12.2 Real pi 1.7 evidence (headless RPC, `/tmp` project)
+
+Project `.pi/extensions/probe.ts` registers `probe_tool` (factory load) and
+`probe_late_tool` (inside `session_start`), and records `getAllTools()` /
+`getActiveTools()`.
+
+| Scenario | Observed |
+|---|---|
+| `pi --mode rpc -a` (trusted, no `--tools`) | all: `read,bash,powershell,edit,write,grep,find,ls,probe_tool,probe_late_tool,codemode,tool_search`; active: `read,bash,edit,write,codemode,probe_tool,probe_late_tool` |
+| `pi --mode rpc -na` | project extension never loads (no probe record) |
+| `-a --exclude-tools probe_*` | both probe tools removed from registration and active set; codemode kept |
+| `-a --exclude-tools bash` | `bash` gone, project tools still active |
+| `rteam delegate alice` with operator trust (real pi + real model) | probe log shows `probe_tool`, `probe_late_tool`, `rteam`, `codemode` all active; delegate returned `OK` |
+| `rteam delegate bob` untrusted (real pi) | only the employee-profile extension recorded; project extension absent; tools = `read,bash,edit,write,codemode,rteam` (strict allowlist) |
+| `rteam update alice --tool-deny 'probe_*'` then trusted delegate | probe tools gone, `rteam`/`codemode` still active; delegate returned `OK` |
+
+### 12.3 Manual acceptance matrix (⏳ pending)
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | `/trust` in a real chat persists to `~/.pi/agent/trust.json` | ⏳ pending | Untrust the repo, `rteam chat alice`, answer the trust prompt, then check the global `trust.json` and a second employee's launch (`-a`) |
+| 2 | Trusted chat loads a project package plugin (e.g. `pi-web-access`) | ⏳ pending | Install a project plugin in `.pi/settings.json`, trust the project, confirm its tools are callable from the TUI |
+| 3 | `--no-trust-project` isolates a trusted workspace in the TUI | ⏳ pending | Run `rteam chat alice --no-trust-project` and confirm plugin tools are unavailable |
+| 4 | `rteam status` stays isolated on a trusted workspace | ⏳ pending | Watch for absence of project extension side effects during `rteam status` |
+| 5 | fd/rg are not re-downloaded on the second chat | ⏳ pending | Chat twice in the same overlay, confirm no download output and that `<overlay>/bin` is populated |
+| 6 | Deny a project tool from the TUI (`--tool-deny probe_tool`) | ⏳ pending | Confirm the tool disappears while other project tools remain |
+
+Boundaries: project trust executes project extension code inside employee
+processes; deny (exact or glob) is the only tool boundary in trusted mode;
+concurrent `/trust` answers can overwrite each other (pi locks per overlay path).
