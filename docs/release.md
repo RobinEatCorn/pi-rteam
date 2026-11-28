@@ -78,10 +78,12 @@ npm install -g --prefix "$PREFIX" --install-links=true "git+file://$TMP/rteam"
 "$PREFIX/bin/rteam" --version
 ```
 
-`--install-links=true` is needed for a local `git+file://` URL on npm versions
-that otherwise treat file URLs as links (verified with npm 11.13.0). It forces
-npm to pack the Git checkout instead of leaving a symlink into its cache. A
-remote `git+https://` install does not need this flag.
+On npm 11.13.0, a global install from a Git URL can be left as a symlink into
+npm's temporary clone cache, which is removed after the install; the resulting
+`rteam` command is then broken. `--install-links=true` forces npm to pack and
+install the checkout as a regular package. Use it for local Git install checks
+and for Git installs on npm versions that show this behavior. Tarball installs
+do not need the flag.
 
 The Git check must be run against a commit that contains `dist/`. Do not build
 inside the clone before installing; the point of the check is that the committed
