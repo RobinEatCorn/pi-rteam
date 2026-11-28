@@ -4,6 +4,7 @@
 > 结论：**不能**。`pi install` 能成功克隆并执行 `npm install --omit=dev`，但安装后的内容既没有可加载的 pi 资源，也没有可执行的 `rteam` CLI。
 > **D1 已确认：A。** `pi install` 不承担 rteam CLI 的安装职责；CLI 通过 npm/tarball 安装。
 > 本计划只规划安装/分发，不改变 Phase 1 已确认的运行语义。
+> 任务组 2 实施报告：`plan/rteam-phase-2-task-group-2-report.md`。
 
 ---
 
