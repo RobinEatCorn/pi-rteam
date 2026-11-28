@@ -101,7 +101,8 @@ test("effective allowlist reflects employee tools and always contains rteam", ()
       settings: recruited.employee.settings,
       employeeTools: recruited.employee.metadata.tools,
     });
-    assert.deepEqual(allowlist.tools, ["read", "edit", "write", "rteam"]);
+    // bash is denied; codemode ships in the new-employee default tool set.
+    assert.deepEqual(allowlist.tools, ["read", "edit", "write", "codemode", "rteam"]);
   } finally {
     workspace.cleanup();
   }

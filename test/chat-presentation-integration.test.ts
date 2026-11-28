@@ -112,7 +112,8 @@ test("chat runs the TUI on a stable presentation overlay", async () => {
     assert.equal(overlaySettings.hideThinkingBlock, true);
     assert.equal(overlaySettings.defaultModel, undefined);
     assert.equal(overlaySettings.sessionDir, undefined);
-    assert.deepEqual(overlaySettings.defaultTools, ["read", "bash", "edit", "write"]);
+    // Employee tools win; the operator's "+codemode" entry is not inherited.
+    assert.deepEqual(overlaySettings.defaultTools, ["read", "bash", "edit", "write", "codemode"]);
     assert.deepEqual(json(join(result.presentation.agentDir, "keybindings.json")), { "app.exit": "ctrl+e" });
     assert.equal(existsSync(join(result.presentation.agentDir, "themes", "probe-theme.json")), true);
     // Employee resources are visible through the overlay.

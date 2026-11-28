@@ -16,6 +16,7 @@ import {
   getEmployeeStatus,
   snapshotSession,
 } from "../src/runtime.js";
+import { loadEmployee } from "../src/employee.js";
 import { makeWorkspace, recruitTestEmployee } from "./helpers.js";
 
 const FAKE_PI = resolve("test/fixtures/fake-pi.mjs");
@@ -483,6 +484,77 @@ test("status reports configured model/thinking without applying them", async () 
   } finally {
     if (previous === undefined) delete process.env.RTEAM_APPLY_BEHAVIOR;
     else process.env.RTEAM_APPLY_BEHAVIOR = previous;
+    workspace.cleanup();
+  }
+});
+
+/** Read the value passed to `--tools` from a fake-pi start record. */
+function launchedTools(entry: Record<string, unknown>): string[] {
+  const args = (entry.args ?? []) as string[];
+  const index = args.indexOf("--tools");
+  assert.notEqual(index, -1, "every launch must pass --tools explicitly");
+  return String(args[index + 1] ?? "").split(",").filter(Boolean);
+}
+
+test("new employees launch with codemode in --tools for delegate/consult/status", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace);
+    assert.deepEqual(
+      (recruited.employee.settings.defaultTools as string[]).includes("codemode"),
+      true,
+    );
+    const log = join(workspace.root, "codemode-tools.log");
+    const env = fakeEnv(log);
+
+    await delegateEmployee(workspace.root, "alice", { task: "inspect" }, { piCommand: [process.execPath, FAKE_PI], env, timeoutMs: 5_000 });
+    await consultEmployee(workspace.root, "alice", { question: "why?" }, { piCommand: [process.execPath, FAKE_PI], env, timeoutMs: 5_000 });
+    await getEmployeeStatus(workspace.root, "alice", { piCommand: [process.execPath, FAKE_PI], env });
+
+    const starts = readLog(log).filter((entry) => entry.event === "start");
+    assert.ok(starts.length >= 3);
+    for (const entry of starts) {
+      const tools = launchedTools(entry);
+      assert.ok(tools.includes("codemode"), `missing codemode in ${String(entry.mode)} --tools: ${tools.join(",")}`);
+      // The directly declared tools stay: codemode.mode stays "on", never "only".
+      for (const tool of ["read", "bash", "edit", "write", "rteam"]) {
+        assert.ok(tools.includes(tool), `missing ${tool} in ${tools.join(",")}`);
+      }
+      // codemode is activated via --tools, never via a bespoke CLI flag.
+      const args = (entry.args ?? []) as string[];
+      assert.equal(args.includes("--codemode"), false);
+      assert.equal(args.includes("--no-codemode"), false);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("codemode stays out of the launch tools for legacy employees and after --tool-deny", async () => {
+  const workspace = makeWorkspace();
+  try {
+    // A legacy employee whose settings.json predates the codemode default.
+    const legacy = recruitTestEmployee(workspace, "legacy");
+    const legacySettingsPath = join(loadEmployee(workspace.root, "legacy").employeeDir, "settings.json");
+    const legacySettings = JSON.parse(readFileSync(legacySettingsPath, "utf8")) as Record<string, unknown>;
+    legacySettings.defaultTools = ["read", "bash", "edit", "write"];
+    writeFileSync(legacySettingsPath, `${JSON.stringify(legacySettings, null, 2)}\n`, "utf8");
+    assert.deepEqual(legacy.employee.metadata.tools.allow, []);
+
+    // A new employee that denies codemode explicitly.
+    recruitTestEmployee(workspace, "denied", { tools: { allow: [], deny: ["codemode"], extensions: ["rteam"] } });
+
+    const log = join(workspace.root, "codemode-legacy.log");
+    const env = fakeEnv(log);
+    await delegateEmployee(workspace.root, "legacy", { task: "inspect" }, { piCommand: [process.execPath, FAKE_PI], env, timeoutMs: 5_000 });
+    await delegateEmployee(workspace.root, "denied", { task: "inspect" }, { piCommand: [process.execPath, FAKE_PI], env, timeoutMs: 5_000 });
+
+    const starts = readLog(log).filter((entry) => entry.event === "start");
+    assert.equal(starts.length, 2);
+    for (const entry of starts) {
+      assert.equal(launchedTools(entry).includes("codemode"), false);
+    }
+  } finally {
     workspace.cleanup();
   }
 });

@@ -479,7 +479,10 @@ test("buildPresentationOverlay links employee resources and generates display fi
     assert.equal(settings.defaultThinkingLevel, undefined);
     assert.equal(settings.sessionDir, undefined);
     assert.equal(settings.lastChangelogVersion, undefined);
-    assert.deepEqual(settings.defaultTools, ["read", "bash", "edit", "write"]);
+    // The employee's own tool settings stay authoritative; the operator's
+    // "+codemode" defaultTools entry must never be inherited.
+    assert.deepEqual(settings.defaultTools, employee.settings.defaultTools);
+    assert.deepEqual(settings.defaultTools, ["read", "bash", "edit", "write", "codemode"]);
 
     // Generated settings keep the operator's explicit theme paths (absolute).
     assert.deepEqual(settings.themes, [join(resolve(sourceDir), "themes", "global-theme.json")]);

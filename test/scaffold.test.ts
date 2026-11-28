@@ -5,7 +5,15 @@ import test from "node:test";
 import { isRteamError } from "../src/errors.js";
 import { loadEmployee } from "../src/employee.js";
 import { inspectSessionFile, readSessionHeader } from "../src/generation.js";
-import { agentExtensionIdentity, ensureRteamAgentExtension, recruitEmployee } from "../src/scaffold.js";
+import {
+  DEFAULT_EMPLOYEE_TOOL_NAMES,
+  agentExtensionIdentity,
+  defaultEmployeeSettings,
+  ensureRteamAgentExtension,
+  neutralToolDefaults,
+  recruitEmployee,
+} from "../src/scaffold.js";
+import { computeToolAllowlist } from "../src/tools.js";
 import { makeWorkspace, readJson, readText, recruitTestEmployee } from "./helpers.js";
 
 test("recruit creates a complete pi agentDir profile", () => {
@@ -43,6 +51,15 @@ test("recruit creates a complete pi agentDir profile", () => {
     assert.match(extension, /createRteamAgentExtension/);
     assert.match(extension, /"employee": "alice"/);
     assert.match(extension, /"companyDir":/);
+    assert.deepEqual(readJson(join(dir, "settings.json")).defaultTools, [
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "codemode",
+    ]);
+    // codemode is a pi built-in extension tool, not an rteam-declared extension.
+    assert.deepEqual(employee.metadata.tools.extensions, ["rteam"]);
     assert.equal(readJson(join(dir, "settings.json")).compaction !== undefined, true);
     assert.equal((readJson(join(dir, "settings.json")).compaction as { enabled: boolean }).enabled, false);
     assert.ok(lstatSync(join(dir, "auth.json")).isSymbolicLink());
@@ -175,4 +192,22 @@ test("recruit writes defaultThinkingLevel only when thinking is provided", () =>
   } finally {
     workspace.cleanup();
   }
+});
+
+test("new employees default to the pi tools plus codemode; the neutral baseline stays at four", () => {
+  assert.deepEqual([...DEFAULT_EMPLOYEE_TOOL_NAMES], ["read", "bash", "edit", "write", "codemode"]);
+  assert.deepEqual([...neutralToolDefaults], ["read", "bash", "edit", "write"]);
+
+  const settings = defaultEmployeeSettings();
+  assert.deepEqual(settings.defaultTools, ["read", "bash", "edit", "write", "codemode"]);
+  // The default settings object is a fresh copy: mutating it must not leak.
+  (settings.defaultTools as string[]).push("grep");
+  assert.deepEqual(defaultEmployeeSettings().defaultTools, ["read", "bash", "edit", "write", "codemode"]);
+
+  const allowlist = computeToolAllowlist({
+    settings,
+    employeeTools: { allow: [], deny: [], extensions: ["rteam"] },
+  });
+  assert.deepEqual(allowlist.tools, ["read", "bash", "edit", "write", "codemode", "grep", "rteam"]);
+  assert.equal(allowlist.warnings.some((entry) => entry.code === "tool-unknown"), false);
 });

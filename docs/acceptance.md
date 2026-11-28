@@ -605,3 +605,87 @@ outside the TG1/TG2B read-only `get_state` probes. Every item below is
   the write); see the TG1 report.
 - Real TUI rendering, real-model prompting, and Windows-specific behavior remain
   operator checks, exactly as in §8.
+
+## 10. Codemode default for new employees
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-codemode-default.md`. Report: `plan/rteam-codemode-default-report.md`.
+
+Scope: `rteam recruit` / agent `recruit` now write
+`settings.defaultTools = ["read","bash","edit","write","codemode"]`. Existing
+employees are never backfilled. No new CLI flag, no `codemode.mode` override; the
+Phase 3 presentation overlay's inheritance/isolation semantics are unchanged
+(the employee's own tool list still wins).
+
+### 10.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 151/151 | +5 tests over Phase 4's 146 (see below) |
+| `npm run compile` | ✅ | `dist/**` regenerated from `src/**` |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+
+Covered by the suite:
+
+- `test/scaffold.test.ts`: recruited `settings.json` has the 5-tool list;
+  `employee.json.tools` stays `{allow:[],deny:[],extensions:["rteam"]}`;
+  `DEFAULT_EMPLOYEE_TOOL_NAMES` is the 5-tool list, `neutralToolDefaults` stays
+  the 4-tool neutral baseline, and `defaultEmployeeSettings()` returns a fresh
+  copy (mutation does not leak);
+- `test/operations.test.ts`: the default allowlist for a new employee is
+  `read, bash, edit, write, codemode, rteam` (after `--tool-deny bash`:
+  `read, edit, write, codemode, rteam`), with no `tool-unknown` diagnostic;
+- `test/tools.test.ts`: `codemode` is a known built-in extension tool name
+  (unchanged contract);
+- `test/runtime.test.ts`: `delegate`, `consult`, and `status` launches pass
+  `--tools` containing `codemode` **and** `read,bash,edit,write,rteam`; no
+  `--codemode`/`--no-codemode`/`--model`/`--thinking` flag is ever added; a
+  legacy employee (hand-written 4-tool `defaultTools`) and a
+  `--tool-deny codemode` employee launch **without** codemode;
+- `test/cli-codemode.test.ts`: `recruit` → `show`/`show --json` list codemode
+  with zero allowlist warnings; `--tool-deny codemode` removes it from the
+  effective allowlist while `settings.defaultTools` keeps it;
+  `--tool-allow codemode` opts a legacy employee in without touching its
+  `settings.json`; an explicit `--setting defaultTools=[...]` still wins
+  (rteam never injects codemode).
+
+### 10.2 Real pi 1.7 smoke (headless, `/tmp` profile)
+
+No bare TUI. A probe extension in a throwaway `/tmp` agent profile recorded
+`pi.getActiveTools()` / `pi.getAllTools()` at `session_start`; probe files were
+deleted afterwards.
+
+| Scenario | Launch | Observed |
+|---|---|---|
+| New employee (rteam `status`, real `--tools read,bash,edit,write,codemode,rteam`) | `pi --mode rpc --tools ...` | `activeTools = read,bash,edit,write,codemode,rteam`; `codemode` registered with exposure `model-only` (declared to the model, never called natively); `read/bash/edit/write/rteam` stay `direct` → `codemode.mode` is `on`, not `only` |
+| Legacy employee (4-tool settings) | same | `activeTools = read,bash,edit,write,rteam`; `codemode` **not** registered |
+| `--tool-deny codemode` | same | `activeTools = read,bash,edit,write,rteam`; `codemode` **not** registered |
+| Script execution | `pi --print --tools read,bash,edit,write,codemode --model deepseek/deepseek-v4-flash` | Model called `codemode` with `tools.bash({command:"echo CODEMODE_SMOKE_OK"})` → nested `bash` tool_call → `isError:false`, reply `CODEMODE_SMOKE_OK` (exit 0) |
+| Script execution (`read` + `bash`) | same | Codemode script called `tools.read` and `tools.bash` (`wc -l`) → both `isError:false`, reply `3`, exit 0 |
+
+Result: **PASS** — codemode activates under rteam's strict `--tools` allowlist,
+stays inactive when not listed, and a model-issued codemode script can call
+`read`/`bash`.
+
+### 10.3 Manual acceptance matrix (⏳ pending)
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | New `rteam recruit` employee shows codemode in the TUI tool list | ⏳ pending | `rteam recruit demo`, `rteam chat demo`, open the tool list; `read/bash/edit/write` still listed |
+| 2 | A codemode script can call an active tool from the real TUI | ⏳ pending | In chat, ask for a codemode script that runs `bash` `echo ok`; confirm the result renders and no approval error appears |
+| 3 | `rteam update demo --tool-deny codemode` hides it in a running/new TUI | ⏳ pending | Deny, restart chat, confirm codemode is gone and `read/bash` remain |
+| 4 | Legacy employee stays 4-tool until opted in | ⏳ pending | Show an older employee, confirm no codemode; `--tool-allow codemode`, restart chat, confirm it appears |
+| 5 | Phase 3 overlay still does not inherit tools/codemode | ⏳ pending | With an operator overlay that lists codemode, confirm the employee's own allowlist is unchanged |
+
+Boundaries: codemode widens capability (scripts reach every active tool, including
+`rteam`); permissions and the allowlist remain the boundary. Denying codemode
+prints a `tool-conflict` warning because `settings.defaultTools` still lists it.

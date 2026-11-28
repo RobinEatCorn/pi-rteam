@@ -86,9 +86,19 @@ organizational role.
 - Report what you changed, what you verified, and any unresolved risk.
 `;
 }
+/**
+ * Tools a newly recruited employee gets by default.
+ *
+ * `codemode` is a pi 1.7 built-in extension tool: listing it in `defaultTools`
+ * (or `--tools`) activates the built-in extension, and `codemode.mode` stays at
+ * pi's default `on`, so `read`/`bash`/`edit`/`write` remain directly declared.
+ * Existing employees are never backfilled; use `rteam update <name>
+ * --tool-allow codemode` to opt in.
+ */
+export const DEFAULT_EMPLOYEE_TOOL_NAMES = [...DEFAULT_TOOLS, "codemode"];
 export function defaultEmployeeSettings() {
     return {
-        defaultTools: [...DEFAULT_TOOLS],
+        defaultTools: [...DEFAULT_EMPLOYEE_TOOL_NAMES],
         compaction: { enabled: false },
     };
 }

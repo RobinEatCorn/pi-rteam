@@ -319,6 +319,10 @@ generation file and its compaction count.
 --json
 ```
 
+New employees are recruited with `settings.defaultTools` =
+`read,bash,edit,write,codemode`; see [Codemode](#codemode) for the mode, how to
+turn it off, and how to opt an older employee in.
+
 `update` options:
 
 ```text
@@ -490,6 +494,8 @@ The effective tool list is computed from two sources:
 
 1. `settings.json` `defaultTools`, using pi's selection semantics:
    - absent: pi's default `read,bash,edit,write`;
+   - `rteam recruit` writes `read,bash,edit,write,codemode` (see
+     [Codemode](#codemode));
    - plain names: replace the base set;
    - `+name` / `-name`: add or remove from the base set;
    - mixed plain and modifiers: plain names are the base, then modifiers apply.
@@ -530,6 +536,41 @@ Recommended starting point for a read-only employee:
 rteam recruit reviewer --model deepseek/deepseek-flash
 rteam update reviewer --tool-deny bash --tool-deny edit --tool-deny write
 ```
+
+### Codemode
+
+New employees are recruited with `codemode` enabled:
+
+```json
+{ "defaultTools": ["read", "bash", "edit", "write", "codemode"] }
+```
+
+`codemode` is a **pi built-in extension tool**, not an rteam extension, so it is
+*not* added to `employee.json.tools.extensions` (that list stays
+`["rteam"]`) and it needs no rteam-specific launch flag: the plain name in
+`defaultTools` activates pi's built-in extension, and the final `--tools`
+allowlist simply contains `codemode` alongside the others.
+
+- **Mode.** rteam never writes `codemode.mode`, so pi's default `on` applies:
+  `read`/`bash`/`edit`/`write` stay directly declared and codemode is additionally
+  available. rteam does not force `only`.
+- **Turn it off:** `rteam update <name> --tool-deny codemode`. This only changes
+  `employee.json.tools.deny`; `settings.defaultTools` still lists codemode, so
+  the human `show` output lists the effective (denied) allowlist while
+  `show --json` also includes the settings. Because denying a tool that the
+  settings enable is a conflict, rteam prints a `tool-conflict` warning ("deny
+  wins") — the same warning `--tool-deny bash` produces.
+- **Existing employees are not backfilled.** Employees recruited before this
+  change keep their 4-tool `defaultTools`. Opt in with
+  `rteam update <name> --tool-allow codemode` (adds to `tools.allow`, leaves
+  `settings.json` alone), or set `defaultTools` explicitly.
+- **Explicit settings win.** Passing `rteam update <name> --setting
+  defaultTools=[...]` (or a programmatic `recruitEmployee({ settings })`)
+  replaces the default; rteam never silently injects `codemode`.
+- **Capability note.** A codemode script can call every active tool, including
+  the `rteam` collaboration tool. Task instructions such as "do not call rteam
+  tools" remain prompt-level, not enforced by codemode; the permission system and
+  the tool allowlist are the real boundary.
 
 The exact tools available also depend on the employee's installed extensions.
 Custom extensions are not a security boundary; review them before installing.
@@ -1056,6 +1097,13 @@ contain the design rationale.
   changes made in a chat TUI live in the overlay (and the session) and are
   regenerated from the operator/employee settings on the next chat. Only
   `--no-user-settings` writes the employee `settings.json`.
+- **Codemode is on for new employees only.** Employees recruited earlier keep
+  their 4-tool `defaultTools`; there is no migration. `--tool-deny codemode`
+  hides it but leaves `settings.defaultTools` unchanged, so `show` prints a
+  `tool-conflict` warning ("deny wins"), like denying any other default tool.
+- **Codemode widens the employee's reach.** Scripts can call every active tool,
+  including `rteam`. "Do not use rteam tools" stays an instruction, not a
+  sandbox; permissions and the allowlist are the boundary.
 - **Model/thinking changes are recorded in the session by design.** The
   `rteam-agent` extension calls `pi.setModel()`/`pi.setThinkingLevel()` on every
   start, so the first start after a configuration change appends one

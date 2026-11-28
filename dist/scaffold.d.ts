@@ -27,6 +27,16 @@ export declare function ensureRteamAgentExtension(identity: AgentExtensionIdenti
 export declare function agentExtensionIdentity(workspaceRoot: string, name: string): AgentExtensionIdentity;
 export declare function defaultGlobalAgentDir(env?: NodeJS.ProcessEnv): string;
 export declare function renderAgentsMd(name: string): string;
+/**
+ * Tools a newly recruited employee gets by default.
+ *
+ * `codemode` is a pi 1.7 built-in extension tool: listing it in `defaultTools`
+ * (or `--tools`) activates the built-in extension, and `codemode.mode` stays at
+ * pi's default `on`, so `read`/`bash`/`edit`/`write` remain directly declared.
+ * Existing employees are never backfilled; use `rteam update <name>
+ * --tool-allow codemode` to opt in.
+ */
+export declare const DEFAULT_EMPLOYEE_TOOL_NAMES: readonly string[];
 export declare function defaultEmployeeSettings(): Record<string, unknown>;
 /** Copy a skill directory into an employee profile through a temp directory + rename. */
 export declare function installSkillFromDir(employeeDir: string, sourceDir: string, name?: string): string;
