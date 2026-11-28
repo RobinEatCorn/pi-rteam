@@ -10,12 +10,12 @@ import test from "node:test";
 const TSX = resolve("node_modules/tsx/dist/cli.mjs");
 const CLI = resolve("src/cli.ts");
 
-function run(cwd: string, args: string[]) {
+function run(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}) {
   const result = spawnSync(process.execPath, [TSX, CLI, ...args], {
     cwd,
     encoding: "utf8",
     timeout: 60_000,
-    env: { ...process.env },
+    env: { ...process.env, ...env },
   });
   assert.equal(result.error, undefined, String(result.error));
   return result;
@@ -123,6 +123,76 @@ test("CLI rejects invalid thinking values and conflicting flags", () => {
     result = run(root, ["recruit", "bob", "--thinking", "banana", "--global-agent-dir", globalAgentDir]);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Invalid thinking level "banana"/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("status shows actual THINKING plus configured model/thinking and stays read-only", () => {
+  const root = mkdtempSync(join(tmpdir(), "rteam-cli-status-"));
+  try {
+    const FAKE_PI = resolve("test/fixtures/fake-pi.mjs");
+    const log = join(root, "status.log");
+    const env = { RTEAM_PI_BIN: FAKE_PI, FAKE_PI_LOG: log };
+    const globalAgentDir = join(root, "global-agent");
+    mkdirSync(globalAgentDir, { recursive: true });
+    writeFileSync(join(globalAgentDir, "auth.json"), "{}\n", "utf8");
+    writeFileSync(join(globalAgentDir, "models.json"), "{}\n", "utf8");
+
+    let result = run(root, ["init"]);
+    assert.equal(result.status, 0, result.stderr);
+    result = run(root, [
+      "recruit",
+      "alice",
+      "--model",
+      "p/m",
+      "--thinking",
+      "high",
+      "--global-agent-dir",
+      globalAgentDir,
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+
+    // --json: actual thinking plus configured values (additive fields).
+    result = run(root, ["status", "alice", "--json"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const statuses = JSON.parse(result.stdout) as Array<{
+      status: {
+        model: string;
+        thinking?: string;
+        configuredModel?: string;
+        configuredThinking?: string;
+      };
+    }>;
+    assert.equal(statuses[0]?.status.model, "fake/fake-model");
+    assert.equal(statuses[0]?.status.thinking, "off");
+    assert.equal(statuses[0]?.status.configuredModel, "p/m");
+    assert.equal(statuses[0]?.status.configuredThinking, "high");
+
+    // Human table: THINKING column sits right after MODEL.
+    result = run(root, ["status", "alice"], env);
+    assert.equal(result.status, 0, result.stderr);
+    const lines = result.stdout.trim().split("\n");
+    assert.equal(lines[0], "NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONTEXT\tACTIVITY");
+    const row = (lines[1] ?? "").split("\t");
+    assert.equal(row[0], "alice");
+    assert.equal(row[4], "fake/fake-model");
+    assert.equal(row[5], "off");
+
+    // status must not enable behaviour application nor pass behaviour flags.
+    const starts = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "start");
+    assert.ok(starts.length >= 2);
+    for (const start of starts) {
+      assert.equal(start.applyBehavior, "0");
+      const args = (start.args ?? []) as string[];
+      assert.equal(args.includes("--model"), false);
+      assert.equal(args.includes("--thinking"), false);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -103,7 +103,14 @@ export interface EmployeeStatus {
   generation: number;
   sessionFile: string;
   recentActivity?: string;
+  /** Active (session) model, as reported by pi's `get_state`. */
   model?: string;
+  /** Active (session) thinking level, as reported by pi's `get_state`. */
+  thinking?: string;
+  /** Employee-configured model (`settings.defaultProvider/defaultModel`), display only. */
+  configuredModel?: string;
+  /** Employee-configured thinking (`settings.defaultThinkingLevel`), display only. */
+  configuredThinking?: string;
   isStreaming?: boolean;
   isCompacting?: boolean;
   autoCompactionEnabled?: boolean;
@@ -802,6 +809,9 @@ export async function getEmployeeStatus(
   const model = state?.model
     ? [state.model.provider, state.model.id].filter((value) => typeof value === "string" && value.length > 0).join("/")
     : undefined;
+  // Display-only: what the employee is configured to use. Applying it is the
+  // rteam-agent extension's job on the next authoritative start, never status.
+  const configured = readConfiguredBehavior(employee.settings);
   return {
     target: targetName,
     active: employee.metadata.active,
@@ -811,6 +821,11 @@ export async function getEmployeeStatus(
     sessionFile: employee.currentGenerationPath,
     ...(recentActivity === undefined ? {} : { recentActivity }),
     ...(model === undefined || model.length === 0 ? {} : { model }),
+    ...(typeof state?.thinkingLevel === "string" && state.thinkingLevel.length > 0
+      ? { thinking: state.thinkingLevel }
+      : {}),
+    ...(configured.model === undefined ? {} : { configuredModel: configured.model }),
+    ...(configured.thinking === undefined ? {} : { configuredThinking: configured.thinking }),
     ...(state?.isStreaming === undefined ? {} : { isStreaming: state.isStreaming }),
     ...(state?.isCompacting === undefined ? {} : { isCompacting: state.isCompacting }),
     ...(state?.autoCompactionEnabled === undefined

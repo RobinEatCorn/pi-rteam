@@ -699,15 +699,15 @@ async function runStatus(args) {
         process.stdout.write("(no employees)\n");
         return 0;
     }
-    process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tCONTEXT\tACTIVITY\n");
+    process.stdout.write("NAME\tACTIVE\tBUSY\tGEN\tMODEL\tTHINKING\tCONTEXT\tACTIVITY\n");
     for (const entry of results) {
         if (!entry.status) {
-            process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
+            process.stdout.write(`${entry.target}\tERROR\t-\t-\t-\t-\t-\t${truncate(entry.error ?? "unknown error")}\n`);
             continue;
         }
         const status = entry.status;
         const context = status.contextUsage?.percent === undefined ? "-" : `${status.contextUsage.percent}%`;
-        process.stdout.write(`${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${context}\t${status.recentActivity ?? "-"}\n`);
+        process.stdout.write(`${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${status.thinking ?? "-"}\t${context}\t${status.recentActivity ?? "-"}\n`);
         if (status.error)
             process.stderr.write(`rteam: ${status.target}: ${status.error}\n`);
         for (const warning of status.uiWarnings)

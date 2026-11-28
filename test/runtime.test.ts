@@ -355,6 +355,9 @@ test("status reads RPC state and lock ownership without taking the lock", async 
     assert.equal(status.active, true);
     assert.equal(status.busy, false);
     assert.equal(status.model, "fake/fake-model");
+    assert.equal(status.thinking, "off");
+    assert.equal(status.configuredModel, undefined);
+    assert.equal(status.configuredThinking, undefined);
     assert.equal(status.contextUsage?.percent, 1.8);
     assert.equal(status.generation, 1);
 
@@ -445,6 +448,38 @@ test("RTEAM_APPLY_BEHAVIOR gates the extension and no behaviour flags are passed
       assert.equal(args.includes("--model"), false, `unexpected --model in ${String(entry.mode)} args`);
       assert.equal(args.includes("--thinking"), false, `unexpected --thinking in ${String(entry.mode)} args`);
     }
+  } finally {
+    if (previous === undefined) delete process.env.RTEAM_APPLY_BEHAVIOR;
+    else process.env.RTEAM_APPLY_BEHAVIOR = previous;
+    workspace.cleanup();
+  }
+});
+
+test("status reports configured model/thinking without applying them", async () => {
+  const workspace = makeWorkspace();
+  const previous = process.env.RTEAM_APPLY_BEHAVIOR;
+  try {
+    // Configured values deliberately differ from what fake-pi reports as actual.
+    recruitTestEmployee(workspace, "alice", { model: { provider: "p", modelId: "m" }, thinking: "high" });
+    const log = join(workspace.root, "status-configured.log");
+    delete process.env.RTEAM_APPLY_BEHAVIOR;
+    const status = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(log),
+    });
+
+    assert.equal(status.model, "fake/fake-model");
+    assert.equal(status.thinking, "off");
+    assert.equal(status.configuredModel, "p/m");
+    assert.equal(status.configuredThinking, "high");
+
+    // status stays read-only: behaviour application disabled, no --model/--thinking.
+    const start = readLog(log).find((entry) => entry.event === "start" && entry.mode === "rpc");
+    assert.ok(start);
+    assert.equal(start.applyBehavior, "0");
+    const args = (start.args ?? []) as string[];
+    assert.equal(args.includes("--model"), false);
+    assert.equal(args.includes("--thinking"), false);
   } finally {
     if (previous === undefined) delete process.env.RTEAM_APPLY_BEHAVIOR;
     else process.env.RTEAM_APPLY_BEHAVIOR = previous;

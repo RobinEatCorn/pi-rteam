@@ -597,6 +597,9 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
     const model = state?.model
         ? [state.model.provider, state.model.id].filter((value) => typeof value === "string" && value.length > 0).join("/")
         : undefined;
+    // Display-only: what the employee is configured to use. Applying it is the
+    // rteam-agent extension's job on the next authoritative start, never status.
+    const configured = readConfiguredBehavior(employee.settings);
     return {
         target: targetName,
         active: employee.metadata.active,
@@ -606,6 +609,11 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
         sessionFile: employee.currentGenerationPath,
         ...(recentActivity === undefined ? {} : { recentActivity }),
         ...(model === undefined || model.length === 0 ? {} : { model }),
+        ...(typeof state?.thinkingLevel === "string" && state.thinkingLevel.length > 0
+            ? { thinking: state.thinkingLevel }
+            : {}),
+        ...(configured.model === undefined ? {} : { configuredModel: configured.model }),
+        ...(configured.thinking === undefined ? {} : { configuredThinking: configured.thinking }),
         ...(state?.isStreaming === undefined ? {} : { isStreaming: state.isStreaming }),
         ...(state?.isCompacting === undefined ? {} : { isCompacting: state.isCompacting }),
         ...(state?.autoCompactionEnabled === undefined
