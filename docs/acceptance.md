@@ -1,10 +1,11 @@
 # rteam Phase 1 — End-to-end acceptance
 
-> Status: Phase 1 acceptance complete.
+> Status: Phase 1 acceptance complete; Phase 2 installation acceptance complete.
 > Date: 2026-11-28.
-> Environment: Linux, Node.js 24.16.0, pi 1.7.0.
+> Environment: Linux, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
 > Real-model checks: `deepseek/deepseek-flash`.
-> Test suite: 80 tests.
+> Test suite: 90 tests.
+> Phase 2 installation matrix: section 7.
 
 This document is the operator-facing checklist and the record of the final
 verification. It is intentionally separate from the design plan and the
@@ -321,3 +322,84 @@ Acceptance does not claim:
 
 These are listed in the README and the Phase 1 plan. They are intentional Phase 1
 boundaries, not silent behavior.
+
+---
+
+## 7. Phase 2 installation acceptance
+
+> Date: 2026-11-28.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> CI also runs Node.js 20 and 24.
+
+### 7.1 Automated installation checks
+
+```bash
+npm run release:check
+npm run acceptance
+npm run test:install
+```
+
+Results:
+
+| Command | Result | What it covers |
+|---|---|---|
+| `npm run release:check` | ✅ | typecheck, check-dist, 90/90 tests, compile, pack dry-run |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end flow, including `rteam doctor` |
+| `npm run test:install` | ✅ PASS | tarball install, no-flag Git install, flag regression control |
+| GitHub Actions CI | ✅ | Node 20 and 24 matrix, check-dist, acceptance, install smoke |
+
+`npm run test:install` verifies:
+
+1. `npm pack` → temporary-prefix global install → `rteam --version` → `rteam doctor`;
+2. clean clone → `npm install -g git+file://...` **without**
+   `--install-links=true` → installed package is a directory, not a symlink →
+   `rteam --version` → `rteam doctor`;
+3. `--install-links=true` install only as an npm regression control.
+
+### 7.2 Installation matrix
+
+| Path | Command | Result | Evidence |
+|---|---|---|---|
+| npm registry (after publish) | `npm install -g rteam` | ⏳ not published | `npm publish --dry-run` passed; no npm credentials in this environment |
+| GitHub Git URL | `npm install -g git+https://github.com/RobinEatCorn/pi-rteam.git` | ✅ | real install from `master`, version `0.1.0`, doctor OK |
+| release tarball | `npm install -g ./rteam-0.1.0.tgz` | ✅ | `npm run test:install` |
+| development checkout | `npm install && npm run compile && npm link` | ✅ | Phase 1 link test; `rteam doctor` |
+| npm Git regression control | `npm install -g --install-links=true git+...` | ✅ | `test:install`; not a user path |
+| `pi install git:...` | — | ❌ not supported | pi installs resources, not CLI `bin`; documented in README |
+
+### 7.3 `rteam doctor` checks
+
+| Check | Healthy result | Failure diagnosis |
+|---|---|---|
+| Node.js | ✅ >= 20 | error with installed version and required version |
+| pi command | ✅ PATH or `RTEAM_PI_BIN` | error with source and path/hint |
+| pi version | ✅ >= 1.7.0 | error for old version; warning if unparseable |
+| dist CLI | ✅ executable + Node shebang | error with rebuild/reinstall hint |
+| auth.json / models.json | ✅ readable | warning with credential path/hint |
+| workspace | ✅ valid `.rteam` | warning if absent; error if broken |
+| lock directory | ✅ writable | error with path/permission hint; skip without a company |
+
+Expected healthy summary:
+
+```text
+Result: 8 ok, 0 warning(s), 0 error(s), 0 skipped
+```
+
+### 7.4 CI and release
+
+- Workflow: `.github/workflows/ci.yml`.
+- Matrix: Node.js 20 and 24 on Ubuntu.
+- Steps: `npm ci` → `npm run check-dist` → `npm run acceptance` →
+  `npm run test:install`.
+- First successful run:
+  `https://github.com/RobinEatCorn/pi-rteam/actions/runs/46148508218`.
+- Release tag: `v0.1.0`.
+- Release artifact: `rteam-0.1.0.tgz` from `npm pack`.
+
+### 7.5 Residual installation limitations
+
+- npm registry publication requires npm credentials and is not performed in this
+  environment; `npm publish --dry-run` passed.
+- Native Windows installation smoke is not run; CI covers Ubuntu Node 20/24.
+- `rteam doctor` checks that credentials are readable but does not make a model
+  request.

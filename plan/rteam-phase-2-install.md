@@ -6,6 +6,7 @@
 > 本计划只规划安装/分发，不改变 Phase 1 已确认的运行语义。
 > 任务组 2 实施报告：`plan/rteam-phase-2-task-group-2-report.md`。
 > 任务组 3 实施报告：`plan/rteam-phase-2-task-group-3-report.md`。
+> Phase 2 发布与验收报告：`plan/rteam-phase-2-report.md`。
 
 ---
 
@@ -256,21 +257,33 @@ export default createRteamAgentExtension({
 - **未来触发条件**：只有用户明确要求“`pi install` 至少安装员工侧扩展”时，才重新规划 root extension + env 身份 + 去重策略。
 - **当前替代**：继续使用 `rteam recruit`/`rteam update` 生成的 per-employee wrapper；README 说明 `pi install` 不适用于 rteam CLI。
 
-### 📦 任务组 5：发布、文档与验收
+### ✅ 任务组 5：发布、文档与验收（已完成；npm registry 待凭据）
 
 - **难度评级**：⭐ [简单]
+- **状态**：已完成（2026-11）。tag、GitHub Release、CI 和报告已完成；npm 实际发布等待登录凭据。
 - **目标**：完成可复现的 release 流程。
 - **行动项**：
-  - [ ] 更新 README：安装、升级、卸载、故障排查。
-  - [ ] 更新 `docs/acceptance.md`：加入安装验收矩阵。
-  - [ ] 添加 GitHub Actions/CI（至少 typecheck、test、compile、check-dist、tarball install、无 flag Git install）。
-  - [ ] 打 tag `v0.1.0`；生成 GitHub Release；附 tarball。
-  - [ ] 如发布 npm：`npm publish --dry-run`、`npm publish`，再验证 `npm install -g rteam@0.1.0`。
-  - [ ] 写 `plan/rteam-phase-2-report.md` 记录结果。
-- **验收**：
-  - 干净机器按文档可以安装并运行；
-  - `pi install` 的行为在文档中明确（支持/不支持的范围）；
-  - 所有安装路径都有可复现检查。
+  - [x] 更新 README：安装、升级、卸载、故障排查。
+  - [x] 更新 `docs/acceptance.md`：加入 Phase 2 安装验收矩阵和 doctor 检查表。
+  - [x] 添加 GitHub Actions/CI：
+    - `.github/workflows/ci.yml`；
+    - Node.js 20 和 24 矩阵；
+    - `npm ci` → `npm run check-dist` → `npm run acceptance` →
+      `npm run test:install`；
+    - 首次成功运行：`https://github.com/RobinEatCorn/pi-rteam/actions/runs/46148508218`。
+  - [x] 打 annotated tag `v0.1.0`；生成 GitHub Release：
+    - `https://github.com/RobinEatCorn/pi-rteam/releases/tag/v0.1.0`；
+    - 附件 `rteam-0.1.0.tgz`。
+  - [x] `npm publish --dry-run` 通过。
+  - [ ] `npm publish` 未执行：本环境没有 npm 登录凭据（`ENEEDAUTH`）。发布后需验证
+    `npm install -g rteam@0.1.0` → `rteam --version` → `rteam doctor`。
+  - [x] 写 `plan/rteam-phase-2-report.md` 记录结果。
+- **验收结果**：
+  - `npm run release:check`、`npm run acceptance`、`npm run test:install` 全部通过；
+  - 真实 GitHub URL 无 flag 安装通过，doctor 健康；
+  - CI 在 Node 20/24 上通过；
+  - README 明确 `pi install` 不是 CLI 安装方式；
+  - 唯一外部待办是 npm registry 发布。
 
 ---
 
