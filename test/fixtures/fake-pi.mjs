@@ -147,6 +147,25 @@ if (mode !== "rpc") {
   const send = (record) => {
     try { process.stdout.write(`${JSON.stringify(record)}\n`); } catch { /* closed */ }
   };
+  // Context metadata knobs. A plugin provider that never declares
+  // `contextWindow` makes pi omit `contextUsage` entirely; after a compaction
+  // without post-compaction usage pi returns `percent: null`.
+  //   FAKE_PI_CONTEXT_USAGE = normal (default) | missing | null | zero
+  //   FAKE_PI_CONTEXT_WINDOW = <number> | missing
+  const contextWindow = () => {
+    const mode = process.env.FAKE_PI_CONTEXT_WINDOW ?? "1000";
+    if (mode === "missing") return undefined;
+    const value = Number(mode);
+    return Number.isFinite(value) ? value : 1000;
+  };
+  const contextUsage = () => {
+    const mode = process.env.FAKE_PI_CONTEXT_USAGE ?? "normal";
+    if (mode === "missing") return undefined;
+    const window = contextWindow() ?? 1000;
+    if (mode === "null") return { tokens: null, contextWindow: window, percent: null };
+    if (mode === "zero") return { tokens: 0, contextWindow: window, percent: 0 };
+    return { tokens: 18, contextWindow: window, percent: 1.8 };
+  };
   const respond = (command, success, data, error) => {
     send({ type: "response", id: command.id, command: command.type, success, ...(data === undefined ? {} : { data }), ...(error === undefined ? {} : { error }) });
   };
@@ -252,10 +271,22 @@ if (mode !== "rpc") {
   };
   const handle = (command) => {
     log({ event: "command", command: command.type, id: command.id });
+    // FAKE_PI_RPC_FAIL=get_state|get_session_stats|both answers with an RPC-level
+    // error so callers can exercise their failure paths (rteam status -> `error`).
+    const failMode = process.env.FAKE_PI_RPC_FAIL ?? "";
+    if (failMode === command.type || failMode === "both") {
+      respond(command, false, undefined, `fake pi forced ${command.type} failure`);
+      return;
+    }
     switch (command.type) {
       case "get_state":
         respond(command, true, {
-          model: { provider: process.env.FAKE_PI_PROVIDER ?? "fake", id: process.env.FAKE_PI_MODEL ?? "fake-model", name: "Fake Model", contextWindow: 1000 },
+          model: {
+            provider: process.env.FAKE_PI_PROVIDER ?? "fake",
+            id: process.env.FAKE_PI_MODEL ?? "fake-model",
+            name: "Fake Model",
+            ...(contextWindow() === undefined ? {} : { contextWindow: contextWindow() }),
+          },
           thinkingLevel: "off",
           isStreaming: running,
           isCompacting: false,
@@ -276,7 +307,7 @@ if (mode !== "rpc") {
           totalMessages: 2,
           tokens: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, total: 18 },
           cost: 0.002,
-          contextUsage: { tokens: 18, contextWindow: 1000, percent: 1.8 },
+          ...(contextUsage() === undefined ? {} : { contextUsage: contextUsage() }),
         });
         return;
       case "set_auto_compaction":

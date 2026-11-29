@@ -101,12 +101,23 @@ export interface RpcSessionStats {
         total?: number;
     };
     cost?: number;
-    contextUsage?: {
-        tokens?: number;
-        contextWindow?: number;
-        percent?: number;
-    };
+    /**
+     * pi's context usage for the current projection.
+     *
+     * pi omits the field entirely when the active model has no usable
+     * `contextWindow` (plugin-registered providers may leave it out), and returns
+     * `tokens: null, percent: null` after a compaction that has no post-compaction
+     * assistant usage yet. Both are "unknown", not zero, so they are preserved here
+     * exactly as pi reported them.
+     */
+    contextUsage?: RpcContextUsage;
     [key: string]: unknown;
+}
+export interface RpcContextUsage {
+    tokens?: number | null;
+    contextWindow?: number;
+    /** `null` means pi could not estimate the current context (see above). */
+    percent?: number | null;
 }
 export interface RpcProcessOptions {
     workspaceRoot: string;

@@ -752,6 +752,40 @@ level (pi clamps it, e.g. configured `high` → actual `max`), or that someone
 changed the model inside a chat. Treat it as "configured ≠ actual", not as
 "the change has not been applied".
 
+### Context usage (`CONTEXT`)
+
+`CONTEXT` is the share of the active model's context window that the current
+session occupies, exactly as pi reports it (`getContextUsage()`). The column is
+honest about what is unknown:
+
+| pi reports | `CONTEXT` | `--json` |
+| --- | --- | --- |
+| `{tokens: N, contextWindow: W, percent: P}` | `P%` | `contextUsage` with `percent: P` |
+| a real zero (`percent: 0`) | `0%` | `percent: 0` |
+| `{tokens: null, percent: null}` — after a compaction, before the next assistant turn | `-` | `percent: null` |
+| no `contextUsage` at all — the model has no usable `contextWindow` | `-` | field omitted (or `{contextWindow: W}` when only `get_state` knows the window) |
+
+- `null` is **not** `0%`. rteam never converts an unknown context into a
+  percentage, and never shows `null%`.
+- When pi omits `contextUsage` because the active model does not declare a
+  `contextWindow`, rteam adds a non-fatal warning
+  (`model-context-window-missing`) that names the model and the fix. `status`
+  still exits 0 and every other column keeps working; `--json` carries it in
+  `contextWarnings`.
+- Plugin providers registered through `pi.registerProvider(...)` must declare
+  `contextWindow` (and `maxTokens`) on each model. Unlike `models.json`, pi does
+  not apply a default there, so the window stays unknown until the plugin
+  declares it. rteam never fills that gap itself: it does **not** substitute pi's
+  `models.json` default (128000), does **not** take a window from another model,
+  and does **not** derive a percentage from `tokens.total` (that is cumulative
+  billed usage for the session, not the current context size). Without a
+  declared window the cell stays `-`; a real percentage requires the plugin to
+  provide the model's real window.
+- If `get_session_stats` omits `contextUsage` but `get_state` still reports a
+  positive `contextWindow` (routed/virtual models), rteam keeps the window as
+  metadata — `contextUsage: {contextWindow: W}` — and still shows `-`, because
+  the token estimate is what is missing.
+
 ### Clearing overrides
 
 `--clear-model` / `--clear-thinking` delete the employee override. The extension
@@ -1440,11 +1474,17 @@ contain the design rationale.
   value until the next chat/RPC start applies it; use `show` (or
   `status --json`'s `configuredModel`/`configuredThinking`) for the configured
   values. `status` runs pi with `RTEAM_APPLY_BEHAVIOR=0` so it never writes.
-- **`status` gained `THINKING` and `CONFIG` columns.** The text table is now
-  `NAME ACTIVE BUSY GEN MODEL THINKING CONFIG CONTEXT ACTIVITY`; scripts that
-  parse the human table need two more columns. `--json` only gained fields
-  (`thinking`, `configuredModel`, `configuredThinking`) — there is no `CONFIG`
-  or `pending` field.
+- **`status` gained `THINKING`, `CONFIG` and `COST` columns.** The text table is
+  now `NAME ACTIVE BUSY GEN MODEL THINKING CONFIG COST CONTEXT ACTIVITY`; scripts
+  that parse the human table need these columns. `--json` only gained fields
+  (`thinking`, `configuredModel`, `configuredThinking`, `totalCost`,
+  `contextUsage`, `contextWarnings`) — there is no `CONFIG` or `pending` field.
+- **`CONTEXT` can stay `-` for plugin models.** A provider registered through
+  `pi.registerProvider(...)` that omits `contextWindow` makes pi skip context
+  usage entirely; rteam then shows `-` plus the `model-context-window-missing`
+  warning instead of guessing a window (pi's 128000 default applies only to
+  `models.json`). After a compaction, `percent: null` also renders as `-` until
+  the next assistant turn. Both are "unknown", never `0%`.
 - **`--clear-model`/`--clear-thinking` do not reset existing sessions.** They
   delete the employee override; sessions keep the values already recorded in
   them, and only a new session starts from pi's defaults.

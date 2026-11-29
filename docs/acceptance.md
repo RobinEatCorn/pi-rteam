@@ -1061,3 +1061,94 @@ Covered by the suite:
 Boundaries: rename never rewrites sessions or `AGENTS.md`; the old name is gone
 (no alias); `locks/<old>` is kept forever; total cost is an estimate from
 `usage.cost`, not a provider bill.
+
+
+## 15. Status `CONTEXT` with plugin-provider models
+
+> Date: 2026-11-29.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Probe: `plan/rteam-status-plugin-provider-context-probe-report.md`. Report:
+> `plan/rteam-status-plugin-provider-context-fix-report.md`.
+
+Scope: `CONTEXT` must never print `null%`, must keep a real `0%`, and must
+distinguish "pi cannot estimate the context yet" from "the model has no context
+window". rteam does not invent a percentage.
+
+### 15.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 252/252 | +9 over the 243 baseline |
+| `npm run compile` | ✅ | `dist/**` regenerated |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build of `src/` |
+| `npm run acceptance` | ✅ PASS | fake-pi end-to-end suite |
+
+Covered by the suite:
+
+- `test/rpc.test.ts` (+2): `contextUsage: {tokens: null, percent: null}` is kept
+  as `null` (not normalized); `percent: 0` is kept as `0`; a missing
+  `contextUsage` stays absent.
+- `test/runtime.test.ts` (+3): status keeps `null` vs `0`; a missing
+  `contextUsage` with `state.model.contextWindow` yields
+  `contextUsage: {contextWindow}` without a fabricated percent; a model that
+  declares no window gets one `model-context-window-missing` warning and no
+  `error`.
+- `test/cli-status-context.test.ts` (4): `formatContext` unit table
+  (`undefined`/`null`/`NaN`/`Infinity` → `-`, `0` → `0%`); table cells `1.8%`,
+  `0%`, `-` (never `null%`); `--json` preserves all three semantics and the
+  fallback window; warning on stderr with exit 0.
+- `test/fixtures/fake-pi.mjs`: new `FAKE_PI_CONTEXT_USAGE`
+  (`normal`|`missing`|`null`|`zero`) and `FAKE_PI_CONTEXT_WINDOW`
+  (`<number>`|`missing`) knobs.
+
+### 15.2 Real pi 1.7.0 evidence
+
+Minimal extension using `pi.registerProvider("litellm", { models: [...] })` in a
+`/tmp` employee agent dir, `rteam status` via real pi (no network requests):
+
+| Model definition | `status` table CONTEXT | `status --json` |
+|---|---|---|
+| plugin model, **no** `contextWindow` (`litellm/litellm-no-window`) | `-` + stderr `model-context-window-missing` | `contextUsage` omitted, `contextWarnings[0].code = model-context-window-missing` |
+| plugin model with `contextWindow: 200000`, empty session | `0%` | `{tokens: 0, contextWindow: 200000, percent: 0}` |
+| plugin model with `contextWindow: 200000`, session ends with a compaction and no post-compaction assistant turn | `-` (previously `null%`) | `{tokens: null, contextWindow: 200000, percent: null}` |
+
+Additionally verified via real pi RPC that `get_available_models` returns the same
+registry objects: the model without `contextWindow` also lacks it in the catalog,
+so the catalog cannot backfill the window (and matching a routed model would be a
+guess). rteam therefore does not call it.
+
+### 15.3 Manual acceptance matrix (⏳ pending)
+
+| # | Check | Status | How to verify |
+|---|---|---|---|
+| 1 | Real litellm plugin with `contextWindow` declared | ⏳ pending | Run `rteam status` in a workspace whose employee uses the real plugin and confirm a percentage appears |
+| 2 | Real litellm plugin **without** `contextWindow` | ⏳ pending | Confirm `-` plus the `model-context-window-missing` warning, and that `rteam chat` still works |
+| 3 | `CONTEXT` right after a real compaction | ⏳ pending | Compact an employee, then `rteam status` before the next turn: expect `-`, not `null%` |
+| 4 | TUI footer vs `rteam status` | ⏳ pending | Compare pi's own context display with rteam's `CONTEXT` for the same session |
+
+Boundaries: rteam reports what pi reports. A plugin provider that omits
+`contextWindow` cannot be given a percentage by rteam; the fix belongs in the
+plugin's model definition (or in pi's extension-provider composition).
+
+rteam deliberately does **not**:
+
+- substitute the `models.json` default of 128000 for a plugin model that omits
+  `contextWindow` (it would look precise while being a guess);
+- borrow a window from another model in the catalog;
+- derive a percentage from `tokens.total` (cumulative session usage, not the
+  current context);
+- emit `model-context-window-missing` when the RPC probe itself failed — a
+  failed `get_state`/`get_session_stats` reports `error` only, because nothing is
+  known about the model in that case.
+
+A real percentage therefore requires the plugin (or `models.json`) to declare the
+model's real `contextWindow`.

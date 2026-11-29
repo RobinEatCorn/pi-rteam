@@ -381,6 +381,100 @@ test("status reads RPC state and lock ownership without taking the lock", async 
   }
 });
 
+test("status reports null context usage and 0% without converting one into the other", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+
+    // Compaction without post-compaction assistant usage: pi returns percent: null.
+    const unknown = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(join(workspace.root, "status-null.log"), { FAKE_PI_CONTEXT_USAGE: "null" }),
+    });
+    assert.deepEqual(unknown.contextUsage, { tokens: null, contextWindow: 1000, percent: null });
+    assert.equal(unknown.contextWarnings, undefined);
+
+    // A real zero must survive as zero.
+    const zero = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(join(workspace.root, "status-zero.log"), { FAKE_PI_CONTEXT_USAGE: "zero" }),
+    });
+    assert.equal(zero.contextUsage?.percent, 0);
+    assert.equal(zero.contextUsage?.tokens, 0);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status falls back to the state context window when stats omit usage, without inventing a percent", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    // Plugin model declares a window, but pi's limits model reported no usage.
+    const status = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(join(workspace.root, "status-fallback.log"), {
+        FAKE_PI_CONTEXT_USAGE: "missing",
+        FAKE_PI_CONTEXT_WINDOW: "200000",
+      }),
+    });
+    assert.deepEqual(status.contextUsage, { contextWindow: 200000 });
+    assert.equal(status.contextUsage?.percent, undefined, "no percent may be fabricated");
+    assert.equal("percent" in (status.contextUsage ?? {}), false, "percent key must be absent, not 0");
+    assert.equal("tokens" in (status.contextUsage ?? {}), false, "tokens key must be absent, not 0");
+    assert.equal(status.contextWarnings, undefined);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status warns without failing when the active model declares no context window", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    const status = await getEmployeeStatus(workspace.root, "alice", {
+      piCommand: [process.execPath, FAKE_PI],
+      env: fakeEnv(join(workspace.root, "status-nowindow.log"), {
+        FAKE_PI_CONTEXT_USAGE: "missing",
+        FAKE_PI_CONTEXT_WINDOW: "missing",
+        FAKE_PI_PROVIDER: "litellm",
+        FAKE_PI_MODEL: "litellm-no-window",
+      }),
+    });
+    assert.equal(status.contextUsage, undefined);
+    assert.equal(status.error, undefined);
+    assert.equal(status.model, "litellm/litellm-no-window");
+    assert.equal(status.contextWarnings?.length, 1);
+    assert.equal(status.contextWarnings?.[0]?.code, "model-context-window-missing");
+    assert.match(status.contextWarnings?.[0]?.message ?? "", /does not declare contextWindow/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a failed RPC probe reports the error and never claims the model lacks a context window", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    for (const failMode of ["get_state", "get_session_stats", "both"] as const) {
+      const status = await getEmployeeStatus(workspace.root, "alice", {
+        piCommand: [process.execPath, FAKE_PI],
+        env: fakeEnv(join(workspace.root, `status-fail-${failMode}.log`), {
+          FAKE_PI_RPC_FAIL: failMode,
+          FAKE_PI_CONTEXT_USAGE: "missing",
+          FAKE_PI_CONTEXT_WINDOW: "missing",
+        }),
+      });
+      assert.ok(status.error, `${failMode}: an error must be reported`);
+      assert.match(status.error ?? "", /pi RPC command ".+" failed/);
+      assert.equal(status.contextUsage, undefined);
+      assert.equal(status.contextWarnings, undefined, `${failMode}: must not blame the model metadata`);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
 test("chat restarts the TUI after a handoff and advances one generation", async () => {
   const workspace = makeWorkspace();
   try {

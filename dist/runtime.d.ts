@@ -76,10 +76,15 @@ export interface CompactResult {
     built: BuiltGeneration;
     elapsedMs: number;
 }
+/**
+ * pi's context usage. Mirrors `RpcContextUsage`: `tokens`/`percent` stay `null`
+ * when the current context is unknown (right after a compaction, before the next
+ * assistant turn), and `percent` is absent when the model has no context window.
+ */
 export interface ContextUsage {
-    tokens?: number;
+    tokens?: number | null;
     contextWindow?: number;
-    percent?: number;
+    percent?: number | null;
 }
 export interface EmployeeStatus {
     target: string;
@@ -108,6 +113,8 @@ export interface EmployeeStatus {
     totalCost?: number;
     /** Non-fatal problems while summing totalCost. */
     costWarnings?: Diagnostic[];
+    /** Non-fatal problems while reading context usage (never blocks status). */
+    contextWarnings?: Diagnostic[];
     error?: string;
     uiWarnings: string[];
 }

@@ -24,6 +24,7 @@ import {
 } from "./thinking.js";
 import { chatEmployee } from "./chat.js";
 import { formatCost } from "./cost.js";
+import type { ContextUsage } from "./runtime.js";
 import {
   compactEmployee,
   consultMany,
@@ -929,6 +930,17 @@ Options:
   --all                    Include inactive employees
   --json`;
 
+/**
+ * CONTEXT column. Only a finite number is a percentage; `null` (pi could not
+ * estimate the context after a compaction) and a missing value (the model has no
+ * `contextWindow`) both render as `-`. A real `0%` must stay `0%`.
+ */
+export function formatContext(usage: Pick<ContextUsage, "percent"> | undefined): string {
+  const percent = usage?.percent;
+  if (typeof percent !== "number" || !Number.isFinite(percent)) return "-";
+  return `${percent}%`;
+}
+
 async function runStatus(args: string[]): Promise<number> {
   const parsed = parseCommand(args, { all: { type: "boolean" } }, STATUS_USAGE);
   if (parsed.values.help) {
@@ -954,8 +966,19 @@ async function runStatus(args: string[]): Promise<number> {
       results.push({ target, error: asErrorMessage(error) });
     }
   }
+  // Diagnostics never go to stdout: `--json` output must stay machine-parseable.
+  // They are written once per status entry, in both modes.
+  const writeStatusWarnings = (entry: (typeof results)[number]): void => {
+    for (const warning of entry.status?.costWarnings ?? []) {
+      process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
+    }
+    for (const warning of entry.status?.contextWarnings ?? []) {
+      process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
+    }
+  };
   if (parsed.values.json) {
     printJson(results);
+    for (const entry of results) writeStatusWarnings(entry);
     return failed ? 1 : 0;
   }
   if (results.length === 0) {
@@ -969,15 +992,13 @@ async function runStatus(args: string[]): Promise<number> {
       continue;
     }
     const status = entry.status;
-    const context = status.contextUsage?.percent === undefined ? "-" : `${status.contextUsage.percent}%`;
+    const context = formatContext(status.contextUsage);
     const totalCost = status.totalCost === undefined ? "-" : formatCost(status.totalCost);
     process.stdout.write(
       `${status.target}\t${status.active ? "yes" : "no"}\t${status.busy ? "yes" : "no"}\t${status.generation}\t${status.model ?? "-"}\t${status.thinking ?? "-"}\t${formatConfigDelta(status)}\t${totalCost}\t${context}\t${status.recentActivity ?? "-"}\n`,
     );
     if (status.error) process.stderr.write(`rteam: ${status.target}: ${status.error}\n`);
-    for (const warning of status.costWarnings ?? []) {
-      process.stderr.write(`rteam: warning: ${warning.message} [${warning.code}]\n`);
-    }
+    writeStatusWarnings(entry);
     for (const warning of status.uiWarnings) process.stderr.write(`rteam: ui: ${warning}\n`);
   }
   return failed ? 1 : 0;

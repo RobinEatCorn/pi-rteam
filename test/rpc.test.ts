@@ -47,6 +47,43 @@ test("RPC process correlates responses and reports state/stats", async () => {
   }
 });
 
+test("getSessionStats keeps pi's null context usage instead of normalizing it", async () => {
+  const workspace = makeWorkspace();
+  const { rpc } = rpcFor(workspace, { FAKE_PI_CONTEXT_USAGE: "null" });
+  try {
+    const stats = await rpc.getSessionStats();
+    assert.deepEqual(stats.contextUsage, { tokens: null, contextWindow: 1000, percent: null });
+    assert.equal(stats.contextUsage?.tokens, null);
+    assert.equal(stats.contextUsage?.percent, null);
+  } finally {
+    await rpc.close();
+    workspace.cleanup();
+  }
+});
+
+test("getSessionStats keeps a real 0 percent and omits contextUsage when pi omits it", async () => {
+  const zeroWorkspace = makeWorkspace();
+  const zero = rpcFor(zeroWorkspace, { FAKE_PI_CONTEXT_USAGE: "zero" });
+  try {
+    const stats = await zero.rpc.getSessionStats();
+    assert.equal(stats.contextUsage?.percent, 0);
+    assert.equal(stats.contextUsage?.tokens, 0);
+  } finally {
+    await zero.rpc.close();
+    zeroWorkspace.cleanup();
+  }
+
+  const missingWorkspace = makeWorkspace();
+  const missing = rpcFor(missingWorkspace, { FAKE_PI_CONTEXT_USAGE: "missing", FAKE_PI_CONTEXT_WINDOW: "missing" });
+  try {
+    const stats = await missing.rpc.getSessionStats();
+    assert.equal("contextUsage" in stats, false);
+  } finally {
+    await missing.rpc.close();
+    missingWorkspace.cleanup();
+  }
+});
+
 test("promptAndSettle returns final text and aggregates usage", async () => {
   const workspace = makeWorkspace();
   const { rpc, log } = rpcFor(workspace, { FAKE_PI_REPLY: "RPC-OK" });

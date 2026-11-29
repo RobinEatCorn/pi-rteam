@@ -710,6 +710,42 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
             message: `Could not sum total cost for ${targetName}: ${asErrorMessage(cause)}`,
         });
     }
+    // pi returns no `contextUsage` at all when the active model has no usable
+    // `contextWindow` (plugin providers may register models without it). Fall back
+    // to the window from `get_state` so at least the size is visible, but never
+    // invent a percentage: an unknown context is not 0%.
+    const contextWarnings = [];
+    let contextUsage = stats?.contextUsage;
+    const stateWindow = state?.model?.contextWindow;
+    const statsWindow = stats?.contextUsage?.contextWindow;
+    // Only diagnose a missing window when the probe actually succeeded: if
+    // `get_state`/`get_session_stats` failed (`error`), or pi answered without a
+    // model/stats object, we know nothing about the model and must not claim its
+    // metadata is incomplete.
+    const probeComplete = error === undefined && state !== undefined && state.model !== undefined && stats !== undefined;
+    if (contextUsage === undefined) {
+        if (typeof stateWindow === "number" && Number.isFinite(stateWindow) && stateWindow > 0) {
+            // Window only: no token estimate exists, so no `tokens`/`percent` key is
+            // added. An unknown context is not 0%.
+            contextUsage = { contextWindow: stateWindow };
+        }
+        else if (probeComplete) {
+            const label = model === undefined || model.length === 0 ? "The active model" : `The active model (${model})`;
+            contextWarnings.push({
+                severity: "warning",
+                code: "model-context-window-missing",
+                message: `${label} does not declare contextWindow, so pi cannot report context usage. ` +
+                    `Add contextWindow (and maxTokens) to the provider's model definition to see a percentage.`,
+            });
+        }
+    }
+    else if (!(typeof statsWindow === "number" && Number.isFinite(statsWindow) && statsWindow > 0) &&
+        typeof stateWindow === "number" &&
+        Number.isFinite(stateWindow) &&
+        stateWindow > 0) {
+        // Keep pi's tokens/percent untouched; only fill in the missing window size.
+        contextUsage = { ...contextUsage, contextWindow: stateWindow };
+    }
     return {
         target: targetName,
         active: employee.metadata.active,
@@ -729,11 +765,12 @@ export async function getEmployeeStatus(workspaceRoot, targetName, options = {})
         ...(state?.autoCompactionEnabled === undefined
             ? {}
             : { autoCompactionEnabled: state.autoCompactionEnabled }),
-        ...(stats?.contextUsage === undefined ? {} : { contextUsage: stats.contextUsage }),
+        ...(contextUsage === undefined ? {} : { contextUsage }),
         ...(stats?.tokens === undefined ? {} : { tokens: stats.tokens }),
         ...(stats?.cost === undefined ? {} : { cost: stats.cost }),
         ...(totalCost === undefined ? {} : { totalCost }),
         ...(costWarnings.length === 0 ? {} : { costWarnings }),
+        ...(contextWarnings.length === 0 ? {} : { contextWarnings }),
         ...(error === undefined ? {} : { error }),
         uiWarnings: [...(rpc?.uiWarnings ?? [])],
     };
