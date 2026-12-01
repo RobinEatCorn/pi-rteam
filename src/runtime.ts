@@ -28,6 +28,12 @@ import {
 import { computeToolAllowlist, computeTrustedToolPolicy, type TrustedToolPolicy } from "./tools.js";
 import { resolveReadOnlyTrust, resolveRpcTrust } from "./project-trust.js";
 import { readConfiguredBehavior } from "./thinking.js";
+import {
+  createProgressReporter,
+  delegationSlot,
+  type ProgressReporter,
+  type TargetProgress,
+} from "./progress.js";
 
 export interface TaskRunnerOptions {
   piCommand?: readonly string[];
@@ -38,6 +44,21 @@ export interface TaskRunnerOptions {
   /** Maximum mid-task generation restarts. Defaults to 8. */
   maxRestarts?: number;
   onWait?: (elapsedMs: number) => void;
+  /**
+   * Display-only progress for a delegated employee: one snapshot per visible
+   * change, tagged with its target. Never persisted and never returned in a
+   * result — the TUI renders it, everything else ignores it. A throwing
+   * callback cannot affect the task (each emission is isolated).
+   *
+   * Not used by `consult`/`compact`: only `delegateEmployee` reports progress.
+   */
+  onProgress?: (progress: TargetProgress) => void;
+  /**
+   * Internal: unique slot for this delegation inside one `delegateMany` call.
+   * `delegateMany` sets it per target (input index + name) so duplicate targets
+   * (`["bob", "bob"]`) keep separate progress rows.
+   */
+  progressSlot?: string;
   /** Operator profile holding `trust.json` (`--global-agent-dir`). */
   globalAgentDir?: string;
   /** `--no-trust-project`: force project isolation for this run. */
@@ -278,12 +299,25 @@ function rpcOptions(
   } as const;
 }
 
+/**
+ * `extraOnWait` is an additional lock-wait hook (progress). It is composed with
+ * `options.onWait` so the caller's hook keeps running and parallel targets never
+ * overwrite each other's queued row.
+ */
 async function acquireEmployeeLock(
   employee: LoadedEmployee,
   options: TaskRunnerOptions,
+  extraOnWait?: (elapsedMs: number) => void,
 ): Promise<LockHandle> {
+  const onWait =
+    extraOnWait === undefined
+      ? options.onWait
+      : (elapsedMs: number): void => {
+          options.onWait?.(elapsedMs);
+          extraOnWait(elapsedMs);
+        };
   const lock = createEmployeeLock(employee.companyDir, employee.metadata.name, {
-    ...(options.onWait === undefined ? {} : { onWait: options.onWait }),
+    ...(onWait === undefined ? {} : { onWait }),
   });
   return lock.acquire({
     ...(options.lockTimeoutMs === undefined ? {} : { timeoutMs: options.lockTimeoutMs }),
@@ -542,12 +576,27 @@ export async function delegateEmployee(
   input: DelegateInput,
   options: TaskRunnerOptions = {},
 ): Promise<DelegateResult> {
-  if (input.task.trim().length === 0) {
-    throw new RteamError("INVALID_INPUT", "Delegate task must not be empty");
+  // One reporter per target: parallel delegations must never share state.
+  const progress = createProgressReporter(targetName, {
+    ...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
+    ...(options.progressSlot === undefined ? {} : { slot: options.progressSlot }),
+  });
+  let initial: LoadedEmployee;
+  let handle: LockHandle;
+  try {
+    if (input.task.trim().length === 0) {
+      throw new RteamError("INVALID_INPUT", "Delegate task must not be empty");
+    }
+    initial = loadEmployee(workspaceRoot, targetName);
+    assertActive(initial);
+    handle = await acquireEmployeeLock(initial, options, (elapsedMs) =>
+      progress.setPhase("queued", { waitMs: elapsedMs }),
+    );
+  } catch (error) {
+    reportFailure(progress, error);
+    throw error;
   }
-  const initial = loadEmployee(workspaceRoot, targetName);
-  assertActive(initial);
-  const handle = await acquireEmployeeLock(initial, options);
+  progress.setPhase("starting", { generation: initial.metadata.generation.current });
   let rpc: RpcProcess | undefined;
   try {
     // Reload after acquiring the lock: the employee may have been updated while queued.
@@ -584,7 +633,12 @@ export async function delegateEmployee(
 
     for (;;) {
       const tools = allowlistFor(employee);
-      const active = new RpcProcess(rpcOptions(employee, tools, options));
+      const active = new RpcProcess({
+        ...rpcOptions(employee, tools, options),
+        // Display-only: child events feed the per-target reducer. Wrapped in a
+        // reducer that never throws, and `RpcProcess` isolates it as well.
+        onEvent: (event) => progress.reduce(event),
+      });
       rpc = active;
       const supervised = await runSupervisedPrompt(active, prompt, options);
       addRpcUsage(totalUsage, supervised.result.usage);
@@ -608,6 +662,10 @@ export async function delegateEmployee(
           terminalCompaction = true;
           break;
         }
+        // A new generation is a new context: drop the previous buffer so old
+        // text can never be presented as the current progress.
+        progress.reset({ generation });
+        progress.setPhase("restarting", { generation });
         restarts += 1;
         if (restarts > maxRestarts) {
           throw new RteamError(
@@ -710,6 +768,7 @@ export async function delegateEmployee(
     }
 
     const text = assertRunSucceeded(targetName, finalRun);
+    progress.setPhase("done", { generation });
     return {
       target: targetName,
       from,
@@ -726,10 +785,22 @@ export async function delegateEmployee(
       elapsedMs: Date.now() - started,
       uiWarnings,
     };
+  } catch (error) {
+    reportFailure(progress, error);
+    throw error;
   } finally {
     await rpc?.close().catch(() => undefined);
     await handle.release();
   }
+}
+
+/** Classify a delegate failure for the progress row (display only). */
+function reportFailure(progress: ProgressReporter, error: unknown): void {
+  if (isRteamError(error) && error.code === "TASK_ABORTED") {
+    progress.setPhase("aborted");
+    return;
+  }
+  progress.setPhase("failed", isRteamError(error) ? { code: error.code } : {});
 }
 
 export function snapshotSession(source: string): { directory: string; file: string } {
@@ -882,6 +953,10 @@ export async function consultMany(
  * lock, so the same employee still runs one task at a time. A failure is
  * captured per target (never cancels the others) and results keep the input
  * order, so callers can zip them with the requested targets.
+ *
+ * `options.onProgress` (display-only) is forwarded unchanged to every target;
+ * each `delegateEmployee` builds its own reporter, and every snapshot carries
+ * its `target`, so parallel targets never write into each other's row.
  */
 export async function delegateMany(
   workspaceRoot: string,
@@ -890,7 +965,12 @@ export async function delegateMany(
   options: TaskRunnerOptions = {},
 ): Promise<DelegateManyResult[]> {
   const settled = await Promise.allSettled(
-    targetNames.map((target) => delegateEmployee(workspaceRoot, target, input, options)),
+    targetNames.map((target, index) =>
+      delegateEmployee(workspaceRoot, target, input, {
+        ...options,
+        progressSlot: delegationSlot(index, target),
+      }),
+    ),
   );
   return settled.map((entry, index) => {
     const target = targetNames[index] as string;

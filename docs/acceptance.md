@@ -1152,3 +1152,135 @@ rteam deliberately does **not**:
 
 A real percentage therefore requires the plugin (or `models.json`) to declare the
 model's real `contextWindow`.
+
+---
+
+## 16. Live `delegate` progress in the TUI
+
+> Date: 2026-11-30.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-delegate-progress.md`. Probe:
+> `plan/rteam-delegate-progress-probe-report.md`. Report:
+> `plan/rteam-delegate-progress-report.md`.
+
+Scope: while `rteam delegate` runs, the parent TUI shows a rich per-target panel
+(phase, generation, elapsed, step/tool counters, current tool and the latest
+assistant text) and a footer overview. Progress is **display-only**: it must never reach the parent
+conversation, the tool `content`, the tool `details`, or any session entry, and
+it must be a hard no-op outside the TUI.
+
+### 16.1 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 299/299 | +44 over the 255 baseline |
+| `npm run compile` | ✅ | `dist/` rebuilt from `src/` |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build |
+| `npm run acceptance` | ✅ | typecheck + tests + compile + CLI smoke |
+
+What the new tests pin down:
+
+| Area | Assertion |
+|---|---|
+| reducer deltas | `message_update` is delta-only: text accumulates per `contentIndex`, `text_end` and `message_end` replace it with authoritative content |
+| reducer phases | `tool_execution_start/end` -> `tool`/`tool_result`, `compaction_*` -> `compacting`, `agent_settled` -> `settling`, restart clears the previous generation's text |
+| priority (Q2) | running tool > terminal state > last finished tool > latest assistant text > plain phase |
+| text safety | ANSI/C0 control characters removed, single line, ≤120 chars for summary/tool rows, `sk-`/`ghp_`/`AKIA`/`Bearer`/`password=` redacted, `bash` args never summarised, paths reduced to two segments |
+| widget (Q4, rev2) | rich layout: single target gets summary + tool + **complete** text; 2–3 targets get three-row blocks; 4–5 targets get one compact row each; >5 gets `+N more`; the widget never exceeds 10 array entries even when `maxLines` is raised |
+| rich counters | `step` counts assistant messages, `tools` counts `tool_execution_start`, both survive a generation restart and stay per-target under parallel delegation |
+| rich timing | `elapsed`, current-tool duration and `idle` advance from the injected clock with **no child event**; the 1 s ticker stops once every target is terminal and `end()` cancels it |
+| full text | a 500+ char assistant message reaches the widget data verbatim for a single target (no 100/120-char cut, one array entry, word-wrapped by pi); the multi-target layout uses the tail budget instead, and a compact row stays ≤120 chars |
+| tool + text together | a running tool no longer hides the latest assistant text: both rows are present in the same block |
+| throttle (Q3) | bursts inside one phase collapse into a single repaint; a phase change repaints immediately; identical content is not repainted |
+| cleanup (Q5) | `end()` cancels the timer and clears widget/status, is idempotent, and does not touch other calls' keys |
+| isolation | `ctx.mode` = `rpc`/`json`/`print` -> zero `setWidget`/`setStatus` calls; `notify` is never used for progress; a throwing TUI disables progress without failing the delegate |
+| key uniqueness | widget/status keys embed the tool call id, so concurrent `rteam` calls cannot clear each other |
+| duplicate targets | `["bob","bob"]` gets two rows (`bob`, `bob #2`) that update independently, driven by per-target slots |
+| untrusted text | a target name / tool name / failure code containing `\n`, ESC or C0 characters is sanitized before it reaches the widget (no newline, no ANSI, single row) |
+| terminal vs tool | a timeout/abort that lands while a tool is running renders `failed [CODE]`/`aborted`, not `tool: …` |
+| message roles | `message_start` for `user`/`toolResult`/`custom`/`system` never wipes the assistant text |
+| late UI failure | a panel that painted successfully is still cleared when a later `setWidget` throws |
+| parent session | a delegate run calls `appendEntry` **0** times (progress is display-only) |
+| result integrity | the final tool `content`/`details` contain no progress text, no widget key and no `uiWarnings` from progress; a throwing `onProgress` still returns the same result |
+| rich e2e | two assistant turns + two tool calls through `fake-pi` end at `step 2 · tools 2`, `endedAt >= startedAt`, and the final answer stays visible as the single target's text row |
+| RPC isolation | `RpcProcess.onEvent` exceptions are recorded in `eventCallbackErrors`, never in `uiWarnings`, and never interrupt stdout handling |
+
+### 16.2 Fake-pi evidence (headless, no TUI)
+
+`FAKE_PI_PROGRESS=stream` streams `message_start` -> `text_delta` -> `text_end` ->
+`tool_execution_start` -> `tool_execution_end`, then settles. Feeding it through
+`delegateEmployee` with an `onProgress` collector produced:
+
+```text
+phases: starting, thinking, assistant, assistant, assistant, tool, tool_result,
+        assistant, assistant, settling, done
+texts:  ["Working", "Working on the parser", "FINAL-TEXT"]
+lines:  starting | thinking | "Working" | "Working on the parser" |
+        tool: bash | tool: bash ok (12ms) | done
+result: FINAL-TEXT, uiWarnings: []
+```
+
+With `FAKE_PI_PROGRESS_TURNS=2` (two assistant messages, two tool calls) the
+richest snapshot was:
+
+```text
+rteam delegate · 1 target · 00:00
+  alice · done · gen 1 · 00:00 · step 2 · tools 2
+  "FINAL-TEXT"
+```
+
+The fake child's `bash` args (`echo TOPSECRET-COMMAND`) and result
+(`TOPSECRET-RESULT`) never appear in any progress snapshot or line, and the final
+`DelegateResult` is byte-identical to the run without progress.
+
+### 16.3 Manual acceptance matrix (⏳ pending)
+
+| # | Scenario | Status | Expected observation |
+|---|---|---|---|
+| 1 | Two targets in one delegate | ⏳ pending | Two rows appear immediately; each updates independently; both finish |
+| 2 | Same target delegated twice | ⏳ pending | Second row shows `queued` until the first finishes |
+| 3 | Escape / abort during a run | ⏳ pending | Panel and footer disappear immediately; tool result is aborted/error |
+| 4 | `timeoutSeconds` exceeded | ⏳ pending | Panel cleared; final error mentions the timeout |
+| 5 | Mid-run compaction / restart | ⏳ pending | `compacting` then `restarting · gen N`; no stale text from the previous generation, counters keep growing |
+| 6 | Six or more targets | ⏳ pending | Five rows plus `+N more`, no more than 10 widget entries |
+| 7 | Narrow terminal | ⏳ pending | Summary/tool rows stay single-line; the full text row wraps inside the widget and never enters the transcript |
+| 8 | Transcript check | ⏳ pending | Chat area shows only the final tool result; no progress text anywhere |
+| 9 | Concurrent delegate calls (codemode) | ⏳ pending | Each call keeps its own panel; one finishing does not clear the other |
+| 10 | Nested delegate | ⏳ pending | Parent shows only the direct child's `tool: rteam` activity (no recursion) |
+| 11 | Long answer from one target | ⏳ pending | The complete last message is visible above the editor (several wrapped lines), nothing is cut mid-sentence |
+| 12 | Silent child (long `bash`) | ⏳ pending | Elapsed, tool duration and `idle` keep ticking once per second without new events |
+
+### 16.4 Boundaries and known gaps
+
+- **Not persisted, not replayed.** After the run the panel is gone; the transcript
+  only ever holds the final tool result. There is no progress history.
+- **No RPC host progress.** `rteam` guards on `ctx.mode === "tui"`, so an RPC host
+  never sees progress, by design.
+- **Nested delegation is not recursive.** A child's own `rteam delegate` call shows
+  up as one `tool: rteam` row in the child's progress; its grandchildren are not
+  proxied through the parent.
+- **Redaction is best-effort.** Unusual token shapes may still slip through; the
+  widget deliberately shows no tool args, tool results, stderr or reasoning to
+  keep the exposure surface small.
+- **The full text row is unbounded (by design).** A single-target panel prints the
+  whole latest assistant message as one widget entry; pi word-wraps it, so a very
+  long answer occupies many screen lines and can temporarily push the editor down.
+  The only guard is the 16 KiB assistant buffer. Multi-target panels use the tail
+  budget instead, and 4–5 target rows drop the text when less than ~20 columns
+  remain.
+- **Physical lines ≠ array entries.** pi renders each array entry as a `Text`
+  component that word-wraps, so "≤10 entries" does not mean "≤10 screen lines".
+- **A mid-run abort surfaced a pre-existing `PromiseRejectionHandledWarning`**
+  inside `runSupervisedPrompt`'s waiter bookkeeping under `node:test` (a plain
+  `RpcProcess.promptAndSettle` abort is clean, and no warning is emitted outside
+  the test runner). It predates this change, does not involve the progress code,
+  and is recorded here rather than fixed in this task.

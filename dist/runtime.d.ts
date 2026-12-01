@@ -1,6 +1,7 @@
 import { type Diagnostic, type LoadedEmployee, type LockOwner } from "./types.js";
 import { type BuiltGeneration } from "./generation-builder.js";
 import { type RpcCompactionResult, type RpcSessionStats, type RpcUsage } from "./rpc.js";
+import { type TargetProgress } from "./progress.js";
 export interface TaskRunnerOptions {
     piCommand?: readonly string[];
     env?: NodeJS.ProcessEnv;
@@ -10,6 +11,21 @@ export interface TaskRunnerOptions {
     /** Maximum mid-task generation restarts. Defaults to 8. */
     maxRestarts?: number;
     onWait?: (elapsedMs: number) => void;
+    /**
+     * Display-only progress for a delegated employee: one snapshot per visible
+     * change, tagged with its target. Never persisted and never returned in a
+     * result — the TUI renders it, everything else ignores it. A throwing
+     * callback cannot affect the task (each emission is isolated).
+     *
+     * Not used by `consult`/`compact`: only `delegateEmployee` reports progress.
+     */
+    onProgress?: (progress: TargetProgress) => void;
+    /**
+     * Internal: unique slot for this delegation inside one `delegateMany` call.
+     * `delegateMany` sets it per target (input index + name) so duplicate targets
+     * (`["bob", "bob"]`) keep separate progress rows.
+     */
+    progressSlot?: string;
     /** Operator profile holding `trust.json` (`--global-agent-dir`). */
     globalAgentDir?: string;
     /** `--no-trust-project`: force project isolation for this run. */
@@ -167,6 +183,10 @@ export declare function consultMany(workspaceRoot: string, targetNames: readonly
  * lock, so the same employee still runs one task at a time. A failure is
  * captured per target (never cancels the others) and results keep the input
  * order, so callers can zip them with the requested targets.
+ *
+ * `options.onProgress` (display-only) is forwarded unchanged to every target;
+ * each `delegateEmployee` builds its own reporter, and every snapshot carries
+ * its `target`, so parallel targets never write into each other's row.
  */
 export declare function delegateMany(workspaceRoot: string, targetNames: readonly string[], input: DelegateInput, options?: TaskRunnerOptions): Promise<DelegateManyResult[]>;
 export declare function compactEmployee(workspaceRoot: string, targetName: string, options?: TaskRunnerOptions): Promise<CompactResult>;

@@ -29,6 +29,11 @@ import {
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
 import {
+  DelegateProgressRegistry,
+  type DelegateProgressUi,
+  type TargetProgress,
+} from "./progress.js";
+import {
   DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS,
   fireEmployeeLocked,
   recruitEmployeeLocked,
@@ -143,7 +148,7 @@ export function behaviorApplyEnabled(env: NodeJS.ProcessEnv = process.env): bool
 export interface RteamToolContext {
   mode: "tui" | "rpc" | "json" | "print";
   cwd: string;
-  ui: {
+  ui: DelegateProgressUi & {
     notify(message: string, type?: "info" | "warning" | "error"): void;
   };
   compact(options: {
@@ -809,6 +814,7 @@ export function createRteamAgentExtension(
     params: Record<string, unknown>,
     ctx: RteamToolContext,
     signal?: AbortSignal,
+    progress?: DelegateProgressRegistry,
   ): Promise<{ text: string; details: Record<string, unknown> }> {
     const rawAction = stringParam(params, "action");
     if (!rawAction) throw new RteamError("INVALID_INPUT", "action is required");
@@ -861,6 +867,9 @@ export function createRteamAgentExtension(
       // Cycle/depth guard: the path is [..ancestors, this employee].
       const currentPath = delegationPath(identity.employee, signal);
       assertDelegationAllowed(currentPath, targets);
+      // Paint a row per target before the first RPC event arrives, so a queued
+      // employee is visible instead of looking stuck.
+      progress?.begin(targets);
       // All targets start at once (no concurrency limit). Duplicate targets queue
       // on the employee FIFO lock, and a failure never cancels the others.
       const results: DelegateManyResult[] = await operations.delegateMany(
@@ -871,7 +880,15 @@ export function createRteamAgentExtension(
           from: identity.employee,
           ...(expectedOutput === undefined ? {} : { expectedOutput }),
         },
-        { ...runnerOptions(params, signal), delegationChain: currentPath },
+        {
+          ...runnerOptions(params, signal),
+          delegationChain: currentPath,
+          ...(progress === undefined
+            ? {}
+            : {
+                onProgress: (snapshot: TargetProgress) => progress.update(snapshot),
+              }),
+        },
       );
       const failed = results.some((entry) => entry.error !== undefined);
       return {
@@ -1241,10 +1258,21 @@ export function createRteamAgentExtension(
         "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
       ],
       parameters: RTEAM_TOOL_SCHEMA,
-      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      async execute(toolCallId, params, signal, _onUpdate, ctx) {
         const action = typeof params.action === "string" ? params.action : "unknown";
+        // Display-only delegate progress. `ctx.mode` (not `ctx.hasUI`, which is
+        // also true in RPC mode) decides: only the TUI gets a widget, so RPC /
+        // json / print never emit `extension_ui_request`.
+        const progress =
+          ctx.mode === "tui" && typeof ctx.ui?.setWidget === "function"
+            ? new DelegateProgressRegistry({
+                mode: ctx.mode,
+                ui: ctx.ui,
+                toolCallId,
+              })
+            : undefined;
         try {
-          const result = await executeAction(params, ctx, signal);
+          const result = await executeAction(params, ctx, signal, progress);
           // Partial multi-target failures keep their successes in `text`, but the
           // call itself is still an error so the caller cannot miss it.
           const isError = result.details.ok === false ? true : undefined;
@@ -1267,6 +1295,9 @@ export function createRteamAgentExtension(
             },
             isError: true,
           };
+        } finally {
+          // Always clear, including abort, timeout and thrown errors.
+          progress?.end();
         }
       },
     });

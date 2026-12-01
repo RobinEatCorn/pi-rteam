@@ -1088,6 +1088,83 @@ Consultation snapshots are append-only session reads. The reader trims a torn
 trailing JSONL line before copying. Normal and failure paths remove the temporary
 directory; a hard SIGKILL can leave one behind.
 
+### Live delegate progress (TUI only)
+
+While `delegate` runs, the **interactive TUI** shows a panel above the editor with
+a rich per-target summary and a footer overview:
+
+```text
+rteam delegate · 1 target · 02:14
+  bob · running · gen 1 · 02:14 · step 7 · tools 6
+  > read src/parser.ts (00:42)
+  "I traced the failure to the re-entrancy guard in parseExpression(): the operator loop resets this.pos before the nested group consumes the closing paren twice. Fix: snapshot pos, restore it on failure. Regression test added and the suite is green."
+rteam: 1 delegate · 02:14 · bob running
+```
+
+```text
+rteam delegate · 5 targets · 02:14
+  bob    running · gen 1 · 02:14 · step 7 · tools 6 · idle 00:02 · > read src/parser.ts (00:42) · "…parser.test.ts."
+  carol  running · gen 1 · 00:11 · step 2 · tools 1 · > edit src/tokenizer.ts (00:08)
+  dave   running · gen 1 · 00:04 · step 1 · tools 0
+  erin   queued · gen 1 · 00:00
+  frank  queued · gen 1 · 00:00
+rteam: 5 delegates · 02:14 · bob running, carol running, dave running, +2 more
+```
+
+What each part means:
+
+| Column | Meaning |
+|---|---|
+| `running` / `queued` / `thinking` / `compacting` / `restarting` / `settling` / `done` / `failed [CODE]` / `aborted` | current phase of that target |
+| `gen N` | employee generation (bumped by compaction/handoff restarts) |
+| `02:14` | elapsed time for this target (`MM:SS`, or `H:MM:SS`); frozen once it settles |
+| `step N` | assistant messages started so far (one per assistant turn segment) |
+| `tools N` | `tool_execution_start` events so far |
+| `idle 00:02` | time since the last child event, shown when a target has been quiet ≥1s |
+| `> read src/parser.ts (00:42)` | the tool running right now plus how long it has been running |
+| `· bash ok (00:12)` | the last finished tool (when nothing is running) |
+| `"…"` | the latest assistant text — never reasoning, never tool output |
+
+Layout and limits:
+
+- **1 target**: summary + tool + the **complete** latest assistant text. The text is
+  not cut by rteam — only flattened to one line, stripped of ANSI/control
+  characters and best-effort redacted. pi word-wraps that row to the terminal
+  width, so a long message occupies several screen lines.
+- **2–3 targets**: a three-row block each (summary / tool / text tail, tail
+  budget ~100 chars).
+- **4–5 targets**: one compact row each; the text tail gets whatever width is left
+  on the row (and is dropped if less than ~20 chars remain).
+- **More than 5**: the first five rows plus `+N more`.
+- The widget never exceeds **10 array entries** (pi's `MAX_WIDGET_LINES`); rteam
+  trims rather than letting pi drop rows.
+- The only bound on the single-target text is an internal 16 KiB assistant buffer.
+
+Behavior:
+
+- **Display-only.** Progress never enters the parent conversation, the tool result,
+  `details`, or the model context. It is not persisted and cannot be replayed.
+- **TUI only.** `rteam` keys off `ctx.mode === "tui"`, not `hasUI` (which is also
+  true under RPC). RPC, `--json`, `--print` and the `rteam delegate` CLI produce
+  **no** progress UI and no `extension_ui_request`.
+- **Live without events.** A 1 s ticker repaints elapsed / tool duration / idle so
+  the panel never looks frozen (a long `bash` run emits nothing for minutes). The
+  ticker stops once every target has settled and is cancelled on cleanup.
+- **Only safe content.** Rows are stripped of ANSI/control characters, collapsed to
+  one line and scanned for common token shapes. `bash` command lines, tool
+  arguments, tool results, stderr and reasoning are never shown; `read`/`edit` show
+  at most the last two path segments.
+- **Throttled.** Token-level text updates are coalesced to ~150 ms; phase changes
+  (tool start/end, queued -> running, done/failed/aborted, compaction, restart)
+  repaint immediately, and identical content is not repainted.
+- **Always cleaned up.** The panel is cleared in a `finally`, so success, partial
+  failure, abort, timeout and compaction all leave nothing behind. The widget key
+  includes the tool call id, so concurrent `rteam` calls (codemode, two targets)
+  never overwrite each other, and a TUI error silently disables progress instead of
+  breaking the delegation.
+- The final answer is still only in the tool result; the panel is not a completion
+  notification and is gone by the time you read it.
+
 ---
 
 ## Compaction, generations, and cache behavior

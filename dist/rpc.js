@@ -72,6 +72,12 @@ export class RpcProcess {
     exitListeners = new Set();
     uiRequestsSeen = [];
     uiWarningsSeen = [];
+    /**
+     * Failures of the `onEvent` callback. Kept separate from `uiWarnings` on
+     * purpose: progress reporting is display-only, so a broken progress callback
+     * must not change (or annotate) any delegate result. Exposed for tests only.
+     */
+    eventCallbackErrorsSeen = [];
     writeTail = Promise.resolve();
     exitPromise;
     resolveExit;
@@ -178,6 +184,10 @@ export class RpcProcess {
     }
     get uiWarnings() {
         return this.uiWarningsSeen;
+    }
+    /** `onEvent` callback failures, isolated from the run result (diagnostics only). */
+    get eventCallbackErrors() {
+        return this.eventCallbackErrorsSeen;
     }
     get events() {
         return this.eventHistory;
@@ -466,7 +476,14 @@ export class RpcProcess {
         const event = record;
         this.eventSeq += 1;
         this.eventHistory.push(event);
-        this.onEvent?.(event);
+        try {
+            this.onEvent?.(event);
+        }
+        catch (error) {
+            // Isolate the callback: a throwing `onEvent` (progress, telemetry) must
+            // never interrupt stdout processing or the prompt/abort state machine.
+            this.eventCallbackErrorsSeen.push(asErrorMessage(error));
+        }
         for (const listener of this.eventListeners)
             listener(event);
     }

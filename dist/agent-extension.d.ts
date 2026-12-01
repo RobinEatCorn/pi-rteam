@@ -2,6 +2,7 @@ import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee } f
 import { consultMany, compactEmployee, delegateEmployee, delegateMany } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
+import { type DelegateProgressUi } from "./progress.js";
 import { fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked } from "./management.js";
 /**
  * The generated employee wrapper supplies these values. The model can never
@@ -67,7 +68,7 @@ export declare function behaviorApplyEnabled(env?: NodeJS.ProcessEnv): boolean;
 export interface RteamToolContext {
     mode: "tui" | "rpc" | "json" | "print";
     cwd: string;
-    ui: {
+    ui: DelegateProgressUi & {
         notify(message: string, type?: "info" | "warning" | "error"): void;
     };
     compact(options: {

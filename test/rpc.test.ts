@@ -184,3 +184,77 @@ test("extension notify messages surface as uiWarnings for headless callers", asy
     workspace.cleanup();
   }
 });
+
+test("onEvent receives the child's delta events without changing the run", async () => {
+  const workspace = makeWorkspace("rteam-rpc-onevent-");
+  const recruited = recruitTestEmployee(workspace);
+  const seen: string[] = [];
+  const deltas: string[] = [];
+  const rpc = new RpcProcess({
+    workspaceRoot: workspace.root,
+    companyDir: join(workspace.root, ".rteam"),
+    employeeName: "alice",
+    employeeDir: recruited.employee.employeeDir,
+    sessionFile: recruited.sessionFile,
+    tools: ["read", "rteam"],
+    piCommand: [process.execPath, FAKE_PI],
+    env: { FAKE_PI_PROGRESS: "text", FAKE_PI_PROGRESS_STEP: "5", FAKE_PI_REPLY: "DONE" },
+    commandTimeoutMs: 10_000,
+    onEvent: (event) => {
+      seen.push(event.type);
+      const inner = event.assistantMessageEvent;
+      if (typeof inner === "object" && inner !== null && (inner as { type?: string }).type === "text_delta") {
+        deltas.push(String((inner as { delta?: string }).delta));
+      }
+    },
+  });
+  try {
+    const run = await rpc.promptAndSettle("go", { timeoutMs: 20_000 });
+    assert.equal(run.stopReason, "stop");
+    // `message_update` is delta-only: the deltas arrive individually.
+    assert.deepEqual(deltas, ["Working ", "on the parser"]);
+    assert.ok(seen.includes("tool_execution_start") === false, "the text script has no tool events");
+    assert.ok(seen.includes("message_end"));
+    assert.ok(seen.includes("agent_settled"));
+  } finally {
+    await rpc.close();
+    workspace.cleanup();
+  }
+});
+
+test("a throwing onEvent callback is isolated from the run and the result", async () => {
+  const workspace = makeWorkspace("rteam-rpc-onevent-throws-");
+  const recruited = recruitTestEmployee(workspace);
+  const rpc = new RpcProcess({
+    workspaceRoot: workspace.root,
+    companyDir: join(workspace.root, ".rteam"),
+    employeeName: "alice",
+    employeeDir: recruited.employee.employeeDir,
+    sessionFile: recruited.sessionFile,
+    tools: ["read", "rteam"],
+    piCommand: [process.execPath, FAKE_PI],
+    env: { FAKE_PI_PROGRESS: "stream", FAKE_PI_PROGRESS_STEP: "3", FAKE_PI_REPLY: "STILL-OK" },
+    commandTimeoutMs: 10_000,
+    onEvent: () => {
+      throw new Error("progress exploded");
+    },
+  });
+  try {
+    const run = await rpc.promptAndSettle("go", { timeoutMs: 20_000 });
+    assert.equal(run.stopReason, "stop");
+    assert.equal(run.text, "STILL-OK");
+    assert.ok(
+      rpc.eventCallbackErrors.length > 0,
+      "the failure is recorded for diagnostics",
+    );
+    // ...but it never turns into a uiWarning that would surface in a result.
+    assert.equal(
+      rpc.uiWarnings.some((warning) => warning.includes("progress exploded")),
+      false,
+      JSON.stringify(rpc.uiWarnings),
+    );
+  } finally {
+    await rpc.close();
+    workspace.cleanup();
+  }
+});

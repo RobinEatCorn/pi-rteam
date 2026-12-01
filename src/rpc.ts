@@ -266,6 +266,12 @@ export class RpcProcess {
   private readonly exitListeners = new Set<(info: RpcExitInfo) => void>();
   private readonly uiRequestsSeen: RpcUiRequest[] = [];
   private readonly uiWarningsSeen: string[] = [];
+  /**
+   * Failures of the `onEvent` callback. Kept separate from `uiWarnings` on
+   * purpose: progress reporting is display-only, so a broken progress callback
+   * must not change (or annotate) any delegate result. Exposed for tests only.
+   */
+  private readonly eventCallbackErrorsSeen: string[] = [];
   private writeTail: Promise<void> = Promise.resolve();
   private readonly exitPromise: Promise<RpcExitInfo>;
   private resolveExit!: (info: RpcExitInfo) => void;
@@ -379,6 +385,11 @@ export class RpcProcess {
 
   get uiWarnings(): readonly string[] {
     return this.uiWarningsSeen;
+  }
+
+  /** `onEvent` callback failures, isolated from the run result (diagnostics only). */
+  get eventCallbackErrors(): readonly string[] {
+    return this.eventCallbackErrorsSeen;
   }
 
   get events(): readonly RpcEventRecord[] {
@@ -702,7 +713,13 @@ export class RpcProcess {
     const event = record as RpcEventRecord;
     this.eventSeq += 1;
     this.eventHistory.push(event);
-    this.onEvent?.(event);
+    try {
+      this.onEvent?.(event);
+    } catch (error) {
+      // Isolate the callback: a throwing `onEvent` (progress, telemetry) must
+      // never interrupt stdout processing or the prompt/abort state machine.
+      this.eventCallbackErrorsSeen.push(asErrorMessage(error));
+    }
     for (const listener of this.eventListeners) listener(event);
   }
 

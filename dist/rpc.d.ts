@@ -190,6 +190,12 @@ export declare class RpcProcess {
     private readonly exitListeners;
     private readonly uiRequestsSeen;
     private readonly uiWarningsSeen;
+    /**
+     * Failures of the `onEvent` callback. Kept separate from `uiWarnings` on
+     * purpose: progress reporting is display-only, so a broken progress callback
+     * must not change (or annotate) any delegate result. Exposed for tests only.
+     */
+    private readonly eventCallbackErrorsSeen;
     private writeTail;
     private readonly exitPromise;
     private resolveExit;
@@ -207,6 +213,8 @@ export declare class RpcProcess {
     get stderr(): string;
     get uiRequests(): readonly RpcUiRequest[];
     get uiWarnings(): readonly string[];
+    /** `onEvent` callback failures, isolated from the run result (diagnostics only). */
+    get eventCallbackErrors(): readonly string[];
     get events(): readonly RpcEventRecord[];
     get exit(): Promise<RpcExitInfo>;
     send<T = unknown>(command: Record<string, unknown> & {

@@ -231,6 +231,73 @@ if (mode !== "rpc") {
     const delay = promptMode === "slow" ? Number(process.env.FAKE_PI_PROMPT_DELAY ?? 1000) : 10;
     const autoMode = process.env.FAKE_PI_AUTO_COMPACT;
     running = true;
+    // FAKE_PI_PROGRESS<script>: emit a scripted RPC event stream so progress
+    // reduction can be tested end to end.
+    //   text | tool | thinking | blocks | stream
+    // FAKE_PI_PROGRESS_STEP sets the gap between events (default 8ms).
+    const progressMode = process.env.FAKE_PI_PROGRESS;
+    if (progressMode) {
+      const step = Math.max(1, Number(process.env.FAKE_PI_PROGRESS_STEP ?? 8));
+      const reply = process.env.FAKE_PI_REPLY ?? "FAKE-PROGRESS-DONE";
+      let at = 0;
+      const emit = (record) => {
+        at += step;
+        setTimeout(() => {
+          if (!running) return;
+          log({ event: "progress", kind: record.type, sub: record.assistantMessageEvent?.type });
+          send(record);
+        }, at);
+      };
+      const messageStart = () => emit({ type: "message_start", message: { role: "assistant", content: [] } });
+      const textEvents = (index = 0) => {
+        messageStart();
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: index } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: index, delta: "Working " } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: index, delta: "on the parser" } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: index, content: "Working on the parser" } });
+      };
+      const toolEvents = (turn = 1) => {
+        emit({
+          type: "tool_execution_start",
+          toolCallId: `call_fake_${turn}`,
+          toolName: "bash",
+          args: { command: "echo TOPSECRET-COMMAND" },
+        });
+        emit({
+          type: "tool_execution_end",
+          toolCallId: `call_fake_${turn}`,
+          toolName: "bash",
+          result: { stdout: "TOPSECRET-RESULT" },
+          isError: false,
+          durationMs: 12,
+        });
+      };
+      if (progressMode === "text") textEvents();
+      else if (progressMode === "tool") {
+        messageStart();
+        toolEvents();
+      } else if (progressMode === "thinking") {
+        messageStart();
+        emit({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "SECRET-REASONING" } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "SECRET-REASONING" } });
+      } else if (progressMode === "blocks") {
+        messageStart();
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "FIRST" } });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "SECOND" } });
+      } else if (progressMode === "stream") {
+        // FAKE_PI_PROGRESS_TURNS: how many assistant messages (steps) to fake.
+        const turns = Math.max(1, Math.min(5, Number(process.env.FAKE_PI_PROGRESS_TURNS ?? 1)));
+        for (let turn = 1; turn <= turns; turn += 1) {
+          textEvents();
+          toolEvents(turn);
+        }
+      }
+      setTimeout(() => {
+        if (running) settle(reply);
+      }, at + step);
+      return;
+    }
     if (autoMode && !hasCompaction()) {
       if (autoMode === "mid") {
         setTimeout(() => {

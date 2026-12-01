@@ -6,6 +6,7 @@ import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, } 
 import { consultMany, compactEmployee, delegateEmployee, delegateMany, } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
+import { DelegateProgressRegistry, } from "./progress.js";
 import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked, } from "./management.js";
 import { assertDelegationAllowed, readDelegationPath, } from "./delegation.js";
 import { parseThinkingLevel, readConfiguredBehavior } from "./thinking.js";
@@ -594,7 +595,7 @@ export function createRteamAgentExtension(identity, options = {}) {
             },
         };
     }
-    async function executeAction(params, ctx, signal) {
+    async function executeAction(params, ctx, signal, progress) {
         const rawAction = stringParam(params, "action");
         if (!rawAction)
             throw new RteamError("INVALID_INPUT", "action is required");
@@ -642,13 +643,24 @@ export function createRteamAgentExtension(identity, options = {}) {
             // Cycle/depth guard: the path is [..ancestors, this employee].
             const currentPath = delegationPath(identity.employee, signal);
             assertDelegationAllowed(currentPath, targets);
+            // Paint a row per target before the first RPC event arrives, so a queued
+            // employee is visible instead of looking stuck.
+            progress?.begin(targets);
             // All targets start at once (no concurrency limit). Duplicate targets queue
             // on the employee FIFO lock, and a failure never cancels the others.
             const results = await operations.delegateMany(identity.workspaceRoot, targets, {
                 task,
                 from: identity.employee,
                 ...(expectedOutput === undefined ? {} : { expectedOutput }),
-            }, { ...runnerOptions(params, signal), delegationChain: currentPath });
+            }, {
+                ...runnerOptions(params, signal),
+                delegationChain: currentPath,
+                ...(progress === undefined
+                    ? {}
+                    : {
+                        onProgress: (snapshot) => progress.update(snapshot),
+                    }),
+            });
             const failed = results.some((entry) => entry.error !== undefined);
             return {
                 text: results.map(formatDelegateEntry).join("\n\n"),
@@ -974,10 +986,20 @@ export function createRteamAgentExtension(identity, options = {}) {
                 "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
             ],
             parameters: RTEAM_TOOL_SCHEMA,
-            async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+            async execute(toolCallId, params, signal, _onUpdate, ctx) {
                 const action = typeof params.action === "string" ? params.action : "unknown";
+                // Display-only delegate progress. `ctx.mode` (not `ctx.hasUI`, which is
+                // also true in RPC mode) decides: only the TUI gets a widget, so RPC /
+                // json / print never emit `extension_ui_request`.
+                const progress = ctx.mode === "tui" && typeof ctx.ui?.setWidget === "function"
+                    ? new DelegateProgressRegistry({
+                        mode: ctx.mode,
+                        ui: ctx.ui,
+                        toolCallId,
+                    })
+                    : undefined;
                 try {
-                    const result = await executeAction(params, ctx, signal);
+                    const result = await executeAction(params, ctx, signal, progress);
                     // Partial multi-target failures keep their successes in `text`, but the
                     // call itself is still an error so the caller cannot miss it.
                     const isError = result.details.ok === false ? true : undefined;
@@ -1001,6 +1023,10 @@ export function createRteamAgentExtension(identity, options = {}) {
                         },
                         isError: true,
                     };
+                }
+                finally {
+                    // Always clear, including abort, timeout and thrown errors.
+                    progress?.end();
                 }
             },
         });

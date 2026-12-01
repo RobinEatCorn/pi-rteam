@@ -16,6 +16,7 @@ import { updateEmployee } from "../src/operations.js";
 import { readCompactRequest } from "../src/compact-request.js";
 import { handoffPath } from "../src/handoff.js";
 import type { ConsultManyResult, CompactResult, DelegateResult } from "../src/runtime.js";
+import type { TargetProgress } from "../src/progress.js";
 import { makeWorkspace, recruitTestEmployee } from "./helpers.js";
 
 interface BehaviorStubs {
@@ -29,6 +30,12 @@ interface BehaviorStubs {
   delegateSleepMs?: number;
   /** Targets whose stubbed delegation rejects. */
   delegateFailTargets?: string[];
+  /** Progress snapshots the stubbed delegation reports for a target. */
+  progressFor?: (target: string) => TargetProgress[];
+  /** Throw from `ui.setWidget` to prove a broken TUI cannot break a delegate. */
+  uiThrows?: boolean;
+  /** Error code the stubbed delegation throws for `delegateFailTargets`. */
+  delegateErrorCode?: string;
 }
 
 /** Peak number of stubbed delegations that were in flight at the same time. */
@@ -46,6 +53,8 @@ interface Harness {
     thinkingLevels: string[];
   };
   concurrency: DelegateConcurrency;
+  /** Every `pi.appendEntry` call (persisted custom entries). */
+  entries: Array<{ customType: string; data?: unknown }>;
   calls: {
     delegate: Array<{ target: string; input: unknown; options: unknown }>;
     consult: Array<{ targets: string[]; input: unknown; options: unknown }>;
@@ -60,6 +69,7 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
   let thinkingLevel = stubs.thinkingLevel ?? "off";
   const toolRef: { value?: RteamToolDefinition } = {};
   const concurrency: DelegateConcurrency = { active: 0, peak: 0 };
+  const entries: Harness["entries"] = [];
   const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const api: RteamPiApi = {
     setModel: async (model: RteamExtensionModel) => {
@@ -80,7 +90,8 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
       handlers.set(event, list);
       return () => undefined;
     },
-    appendEntry() {
+    appendEntry(customType: string, data?: unknown) {
+      entries.push(data === undefined ? { customType } : { customType, data });
       return "entry-id";
     },
   };
@@ -91,12 +102,18 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
     options: unknown,
   ): Promise<DelegateResult> => {
     calls.delegate.push({ target, input, options });
+    const onProgress = (options as { onProgress?: (progress: TargetProgress) => void } | undefined)?.onProgress;
+    if (onProgress !== undefined && stubs.progressFor !== undefined) {
+      for (const progress of stubs.progressFor(target)) onProgress(progress);
+    }
     concurrency.active += 1;
     concurrency.peak = Math.max(concurrency.peak, concurrency.active);
     try {
       if (stubs.delegateSleepMs) await new Promise((r) => setTimeout(r, stubs.delegateSleepMs));
       if (stubs.delegateFailTargets?.includes(target)) {
-        throw Object.assign(new Error(`stub failure for ${target}`), { code: "TASK_FAILED" });
+        throw Object.assign(new Error(`stub failure for ${target}`), {
+          code: stubs.delegateErrorCode ?? "TASK_FAILED",
+        });
       }
     } finally {
       concurrency.active -= 1;
@@ -173,12 +190,18 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
   });
   factory(api);
   assert.ok(toolRef.value);
-  return { tool: toolRef.value, handlers, api, behavior, calls, concurrency };
+  return { tool: toolRef.value, handlers, api, behavior, calls, concurrency, entries };
 }
 
-function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
+function makeContext(
+  mode: RteamToolContext["mode"],
+  cwd = process.cwd(),
+  stubs: BehaviorStubs = {},
+) {
   const compactions: unknown[] = [];
   const notifications: string[] = [];
+  const widgets: Array<{ key: string; lines: string[] | undefined }> = [];
+  const statuses: Array<{ key: string; text: string | undefined }> = [];
   let shutdowns = 0;
   let aborts = 0;
   const context: RteamToolContext = {
@@ -187,6 +210,13 @@ function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
     ui: {
       notify(message) {
         notifications.push(message);
+      },
+      setWidget(key, lines) {
+        widgets.push({ key, lines: lines === undefined ? undefined : [...lines] });
+        if (stubs.uiThrows) throw new Error("tui exploded");
+      },
+      setStatus(key, text) {
+        statuses.push({ key, text });
       },
     },
     compact(options) {
@@ -203,6 +233,8 @@ function makeContext(mode: RteamToolContext["mode"], cwd = process.cwd()) {
     context,
     compactions,
     notifications,
+    widgets,
+    statuses,
     get shutdowns() {
       return shutdowns;
     },
@@ -1041,6 +1073,323 @@ test("management actions take the management lock timeout into account", async (
     const missing = await invoke(harness, { action: "fire", target: "ghost" }, fake.context);
     assert.equal(missing.isError, true);
     assert.match(missing.content[0]?.text ?? "", /EMPLOYEE_NOT_FOUND/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+// ------------------------------------------------------------------ delegate progress
+
+function progressSnapshot(
+  target: string,
+  phase: TargetProgress["phase"],
+  extra: Partial<TargetProgress> = {},
+): TargetProgress {
+  const now = Date.now();
+  return {
+    target,
+    phase,
+    generation: 1,
+    text: "",
+    startedAt: now,
+    steps: 0,
+    tools: 0,
+    updatedAt: now,
+    revision: 1,
+    ...extra,
+  };
+}
+
+test("a TUI delegate shows one progress row per target and clears it afterwards", async () => {
+  const workspace = makeWorkspace("rteam-tui-progress-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice", {
+      delegateSleepMs: 5,
+      progressFor: (target) => [
+        progressSnapshot(target, "starting"),
+        progressSnapshot(target, "assistant", { text: `working on ${target}` }),
+        progressSnapshot(target, "tool", { activeTool: { name: "bash" } }),
+        progressSnapshot(target, "done"),
+      ],
+    });
+    const fake = makeContext("tui", workspace.root);
+
+    const result = await harness.tool.execute(
+      "call-progress",
+      { action: "delegate", target: ["bob", "carol"], task: "do it" },
+      undefined,
+      undefined,
+      fake.context,
+    );
+
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    const keys = new Set(fake.widgets.map((entry) => entry.key));
+    assert.deepEqual([...keys], ["rteam-delegate-progress:call-progress"]);
+    assert.deepEqual([...new Set(fake.statuses.map((entry) => entry.key))], ["rteam-delegate:call-progress"]);
+
+    // A row per target, tagged with what that target was doing.
+    const rendered = fake.widgets.flatMap((entry) => entry.lines ?? []).join("\n");
+    assert.match(rendered, /rteam delegate · 2 targets · 00:00/);
+    assert.match(rendered, /bob · running · gen 1 · 00:00/);
+    assert.match(rendered, /carol · running · gen 1 · 00:00/);
+    assert.match(rendered, /^  > bash$/m);
+    assert.match(rendered, /^ {2}"working on bob"$/m);
+
+    // Cleared in `finally`, and nothing about progress leaks into the result.
+    assert.equal(fake.widgets.at(-1)?.lines, undefined);
+    assert.equal(fake.statuses.at(-1)?.text, undefined);
+    const payload = JSON.stringify(result);
+    assert.equal(payload.includes("rteam-delegate-progress"), false);
+    assert.equal(payload.includes("tool: bash"), false);
+    assert.equal(payload.includes("working on bob"), false);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("delegate progress is a no-op outside the TUI", async () => {
+  const workspace = makeWorkspace("rteam-non-tui-progress-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    for (const mode of ["rpc", "json", "print"] as const) {
+      const harness = makeHarness(workspace.root, "alice", {
+        progressFor: (target) => [progressSnapshot(target, "tool", { activeTool: { name: "bash" } })],
+      });
+      const fake = makeContext(mode, workspace.root);
+      const result = await harness.tool.execute(
+        "call-1",
+        { action: "delegate", target: "bob", task: "do it" },
+        undefined,
+        undefined,
+        fake.context,
+      );
+      assert.equal(result.isError, undefined, result.content[0]?.text);
+      assert.equal(fake.widgets.length, 0, `${mode} must not call setWidget`);
+      assert.equal(fake.statuses.length, 0, `${mode} must not call setStatus`);
+      assert.equal(fake.notifications.length, 0, "progress never uses notify");
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a failing delegate still clears the TUI progress and keeps its error", async () => {
+  const workspace = makeWorkspace("rteam-progress-fail-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice", {
+      delegateFailTargets: ["bob"],
+      progressFor: (target) => [
+        progressSnapshot(target, "tool", { activeTool: { name: "bash" } }),
+        progressSnapshot(target, "failed", { code: "TASK_FAILED" }),
+      ],
+    });
+    const fake = makeContext("tui", workspace.root);
+
+    const result = await harness.tool.execute(
+      "call-fail",
+      { action: "delegate", target: "bob", task: "do it" },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0]?.text ?? "", /failed/);
+    const rendered = fake.widgets.flatMap((entry) => entry.lines ?? []).join("\n");
+    assert.match(rendered, /bob · failed \[TASK_FAILED\] · gen 1 · 00:00/);
+    assert.equal(fake.widgets.at(-1)?.lines, undefined, "the panel is cleared on failure");
+    assert.equal(fake.statuses.at(-1)?.text, undefined);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("non-delegate actions never touch the TUI progress panel", async () => {
+  const workspace = makeWorkspace("rteam-progress-list-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob", { permissions: { manage: true, compactOthers: true } });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("tui", workspace.root);
+    const actions: Array<Record<string, unknown>> = [
+      { action: "list" },
+      { action: "show", target: "alice" },
+      { action: "history", target: "alice" },
+      { action: "consult", target: "bob", question: "status?" },
+      { action: "compact", target: "self" },
+    ];
+    for (const params of actions) {
+      const result = await harness.tool.execute("call-x", params, undefined, undefined, fake.context);
+      assert.equal(result.isError, undefined, `${String(params.action)}: ${result.content[0]?.text}`);
+    }
+    assert.equal(fake.widgets.length, 0, "read-only actions paint nothing and clear nothing");
+    assert.equal(fake.statuses.length, 0);
+
+    // A management action paints nothing either (it notifies instead).
+    const manager = makeHarness(workspace.root, "bob");
+    const managed = await manager.tool.execute(
+      "call-manage",
+      { action: "recruit", target: "carol", lockTimeoutSeconds: 5 },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    assert.equal(managed.isError, undefined, managed.content[0]?.text);
+    assert.equal(fake.widgets.length, 0, "recruit never paints a delegate panel");
+    assert.equal(fake.statuses.length, 0);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a malicious target name is sanitized before it reaches the widget", async () => {
+  const workspace = makeWorkspace("rteam-progress-evil-target-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("tui", workspace.root);
+    const evil = "bob\n\u001b[31mRED\u0007";
+    const result = await harness.tool.execute(
+      "call-evil",
+      { action: "delegate", target: evil, task: "do it" },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    // The stubbed delegation accepts any name; the point here is the display:
+    // the raw tool argument must never reach the terminal.
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    const rendered = fake.widgets.flatMap((entry) => entry.lines ?? []).join("\n");
+    assert.match(rendered, /bob RED/, rendered);
+    for (const entry of fake.widgets) {
+      for (const line of entry.lines ?? []) {
+        assert.equal(line.includes("\u001b"), false, line);
+        assert.equal(line.includes("\n"), false, line);
+        assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(line), false, JSON.stringify(line));
+      }
+    }
+    assert.equal(fake.widgets.at(-1)?.lines, undefined, "the panel is cleared afterwards");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a delegate run adds no parent-session entries and no progress to the transcript", async () => {
+  const workspace = makeWorkspace("rteam-progress-entries-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice", {
+      progressFor: (target) => [progressSnapshot(target, "tool", { activeTool: { name: "bash" } })],
+    });
+    const fake = makeContext("tui", workspace.root);
+    const result = await harness.tool.execute(
+      "call-entries",
+      { action: "delegate", target: "bob", task: "do it" },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    assert.deepEqual(harness.entries, [], "progress is display-only: no appendEntry at all");
+    assert.equal(JSON.stringify(result).includes("rteam delegate ·"), false);
+    assert.equal(fake.widgets.at(-1)?.lines, undefined);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a timeout that lands while a tool runs shows the failure and clears the panel", async () => {
+  const workspace = makeWorkspace("rteam-progress-timeout-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice", {
+      delegateFailTargets: ["bob"],
+      delegateErrorCode: "RPC_TIMEOUT",
+      // The last snapshot still carries an active tool on purpose: the display
+      // must prefer the terminal state (defect fixed in the review).
+      progressFor: (target) => [
+        progressSnapshot(target, "tool", { activeTool: { name: "bash" } }),
+        {
+          ...progressSnapshot(target, "failed", { code: "RPC_TIMEOUT" }),
+          activeTool: { name: "bash" },
+        },
+      ],
+    });
+    const fake = makeContext("tui", workspace.root);
+    const result = await harness.tool.execute(
+      "call-timeout",
+      { action: "delegate", target: "bob", task: "long job", timeoutSeconds: 1 },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    assert.equal(result.isError, true);
+    const rendered = fake.widgets.flatMap((entry) => entry.lines ?? []).join("\n");
+    assert.match(rendered, /bob · failed \[RPC_TIMEOUT\]/, rendered);
+    assert.equal(rendered.includes("> bash"), true, "the running tool was shown first");
+    assert.equal(fake.widgets.at(-1)?.lines, undefined, "the panel is cleared after a timeout");
+    assert.equal(fake.statuses.at(-1)?.text, undefined);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a mid-run compaction/restart is shown and then cleared", async () => {
+  const workspace = makeWorkspace("rteam-progress-compaction-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice", {
+      progressFor: (target) => [
+        progressSnapshot(target, "compacting"),
+        progressSnapshot(target, "restarting", { generation: 2 }),
+        progressSnapshot(target, "done", { generation: 3 }),
+      ],
+    });
+    const fake = makeContext("tui", workspace.root);
+    const result = await harness.tool.execute(
+      "call-compact",
+      { action: "delegate", target: "bob", task: "do it" },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    const rendered = fake.widgets.flatMap((entry) => entry.lines ?? []).join("\n");
+    assert.match(rendered, /bob · compacting · gen 1/);
+    assert.match(rendered, /bob · restarting · gen 2/);
+    assert.match(rendered, /bob · done · gen 3/);
+    assert.equal(fake.widgets.at(-1)?.lines, undefined, "the panel is cleared after a restart");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a throwing TUI widget does not break the delegation", async () => {
+  const workspace = makeWorkspace("rteam-progress-tui-throws-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice", {
+      uiThrows: true,
+      progressFor: (target) => [progressSnapshot(target, "done")],
+    });
+    const fake = makeContext("tui", workspace.root, { uiThrows: true });
+    const result = await harness.tool.execute(
+      "call-boom",
+      { action: "delegate", target: "bob", task: "do it" },
+      undefined,
+      undefined,
+      fake.context,
+    );
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    assert.match(result.content[0]?.text ?? "", /delegated:bob/);
   } finally {
     workspace.cleanup();
   }
