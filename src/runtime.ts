@@ -598,6 +598,7 @@ export async function delegateEmployee(
   }
   progress.setPhase("starting", { generation: initial.metadata.generation.current });
   let rpc: RpcProcess | undefined;
+  let contextRefresher: ContextRefresher | undefined;
   try {
     // Reload after acquiring the lock: the employee may have been updated while queued.
     let employee = loadEmployee(workspaceRoot, targetName);
@@ -633,14 +634,29 @@ export async function delegateEmployee(
 
     for (;;) {
       const tools = allowlistFor(employee);
+      let refreshContext: (() => void) | undefined;
       const active = new RpcProcess({
         ...rpcOptions(employee, tools, options),
         // Display-only: child events feed the per-target reducer. Wrapped in a
         // reducer that never throws, and `RpcProcess` isolates it as well.
-        onEvent: (event) => progress.reduce(event),
+        onEvent: (event) => {
+          progress.reduce(event);
+          // Context size only changes when a turn completes (or a compaction
+          // lands), so refresh right there instead of on a timer.
+          if (event.type === "message_end" || event.type === "compaction_end") refreshContext?.();
+        },
       });
       rpc = active;
+      // Display-only context size: one cheap probe now (so the window shows up
+      // immediately) and one after every completed turn.
+      contextRefresher?.stop();
+      contextRefresher = createContextRefresher(active, progress);
+      refreshContext = () => contextRefresher?.request();
+      contextRefresher.request();
       const supervised = await runSupervisedPrompt(active, prompt, options);
+      // One last look at the child's context so the final row shows pi's own
+      // number instead of the usage estimate of the last turn.
+      await contextRefresher?.refresh();
       addRpcUsage(totalUsage, supervised.result.usage);
       totalCompactions += successfulCompactions(supervised.result).length;
 
@@ -664,6 +680,8 @@ export async function delegateEmployee(
         }
         // A new generation is a new context: drop the previous buffer so old
         // text can never be presented as the current progress.
+        contextRefresher?.stop();
+        contextRefresher = undefined;
         progress.reset({ generation });
         progress.setPhase("restarting", { generation });
         restarts += 1;
@@ -789,9 +807,96 @@ export async function delegateEmployee(
     reportFailure(progress, error);
     throw error;
   } finally {
+    contextRefresher?.stop();
     await rpc?.close().catch(() => undefined);
     await handle.release();
   }
+}
+
+/**
+ * Display-only context-size refresher.
+ *
+ * `get_session_stats` is safe to call while the child is running: pi starts the
+ * prompt without blocking its RPC loop and `getSessionStats()` is a synchronous
+ * projection over the session entries (no agent lock, no model call). Polling is
+ * therefore cheap and never delays the delegation.
+ *
+ * When pi cannot answer (plugin provider without `contextWindow`, or the command
+ * fails) we fall back to `get_state().model.contextWindow` for the window only —
+ * the assistant-usage estimate inside the reducer already covers the tokens.
+ * Everything here is best-effort: errors are swallowed and can never change the
+ * delegate result.
+ */
+interface ContextRefresher {
+  /** Best-effort poll, coalesced with any poll already in flight. */
+  request(): void;
+  /** Await one poll (used before the terminal phase, so the last number is real). */
+  refresh(): Promise<void>;
+  stop(): void;
+}
+
+/**
+ * Probes are display-only, so they get a much shorter timeout than a real
+ * command: a wedged child must never hold up the delegation's terminal phase.
+ */
+const CONTEXT_PROBE_TIMEOUT_MS = 5_000;
+
+function createContextRefresher(rpc: RpcProcess, progress: ProgressReporter): ContextRefresher {
+  let stopped = false;
+  let queued = false;
+  let chain: Promise<void> = Promise.resolve();
+
+  const run = async (): Promise<void> => {
+    try {
+      const stats: RpcSessionStats = await rpc.getSessionStats({ timeoutMs: CONTEXT_PROBE_TIMEOUT_MS });
+      const usage = stats.contextUsage;
+      if (usage !== undefined) {
+        progress.setContext({
+          // `null` is pi's "unknown" (e.g. right after a compaction): propagate it
+          // so the UI drops the stale number instead of showing a wrong one.
+          ...(usage.tokens === undefined ? {} : { tokens: usage.tokens }),
+          ...(usage.contextWindow === undefined ? {} : { contextWindow: usage.contextWindow }),
+          ...(usage.percent === undefined ? {} : { percent: usage.percent }),
+          estimated: false,
+        });
+        if (usage.contextWindow !== undefined) return;
+      }
+    } catch {
+      // Progress must never surface an error; fall through to the state probe.
+    }
+    try {
+      const state = await rpc.getState({ timeoutMs: CONTEXT_PROBE_TIMEOUT_MS });
+      const window = state.model?.contextWindow;
+      if (typeof window === "number" && Number.isFinite(window) && window > 0) {
+        progress.setContext({ contextWindow: window });
+      }
+    } catch {
+      // Same: keep the last known values.
+    }
+  };
+
+  const enqueue = (): Promise<void> => {
+    chain = chain
+      .then(() => (stopped ? undefined : run()))
+      .catch(() => undefined);
+    return chain;
+  };
+
+  return {
+    request(): void {
+      if (stopped || queued) return;
+      queued = true;
+      void enqueue().finally(() => {
+        queued = false;
+      });
+    },
+    refresh(): Promise<void> {
+      return enqueue();
+    },
+    stop(): void {
+      stopped = true;
+    },
+  };
 }
 
 /** Classify a delegate failure for the progress row (display only). */

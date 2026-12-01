@@ -222,9 +222,13 @@ export declare class RpcProcess {
     }, options?: {
         timeoutMs?: number;
     }): Promise<T>;
-    getState(): Promise<RpcState>;
+    getState(options?: {
+        timeoutMs?: number;
+    }): Promise<RpcState>;
     getMessages(): Promise<unknown[]>;
-    getSessionStats(): Promise<RpcSessionStats>;
+    getSessionStats(options?: {
+        timeoutMs?: number;
+    }): Promise<RpcSessionStats>;
     setAutoCompaction(enabled: boolean): Promise<void>;
     compact(options?: {
         customInstructions?: string;

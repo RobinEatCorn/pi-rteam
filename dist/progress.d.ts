@@ -24,6 +24,28 @@ export interface FinishedToolProgress {
     durationMs?: number;
 }
 /**
+ * How much of the child's context window is in use.
+ *
+ * `tokens`/`contextWindow`/`percent` mirror pi's own
+ * `get_session_stats().contextUsage` when it is available. When pi cannot report
+ * it (plugin provider without `contextWindow`, or no assistant usage yet) the
+ * fields are simply absent — rteam never invents a window (no 128000 fallback).
+ */
+export interface ContextProgress {
+    /** Best known context tokens; `undefined` means "unknown". */
+    tokens?: number;
+    /** The model's context window, only when pi actually knows one. */
+    contextWindow?: number;
+    /** 0..100, computed from tokens/window (or pi's own value). */
+    percent?: number;
+    /**
+     * True when `tokens` came from the latest assistant `message_end` usage
+     * instead of pi's session projection: the same quantity pi uses, but without
+     * the trailing-message estimate, so it is an approximation.
+     */
+    estimated?: boolean;
+}
+/**
  * Immutable snapshot of one target's progress. Runtime emits snapshots; the
  * extension registry only formats them, so no mutable state is shared between
  * targets (and none is shared with the parent session).
@@ -51,6 +73,8 @@ export interface TargetProgress {
     steps: number;
     /** `tool_execution_start` events so far (the `tools` counter). */
     tools: number;
+    /** Context window usage of the delegated employee (see `ContextProgress`). */
+    context?: ContextProgress;
     activeTool?: ActiveToolProgress;
     lastTool?: FinishedToolProgress;
     /** Failure code, e.g. `RPC_TIMEOUT`. */
@@ -79,6 +103,10 @@ export declare const PROGRESS_TEXT_LIMIT = 100;
 export declare const PROGRESS_WIDGET_MAX_LINES = 10;
 /** Up to this many targets get a three-row detail block; more get one row each. */
 export declare const PROGRESS_DETAIL_TARGETS = 3;
+/** Default budget for the `latest:` excerpt (60–100 range). */
+export declare const PROGRESS_LATEST_LIMIT = 80;
+/** The excerpt is never squeezed below this, so "what is it doing" always shows. */
+export declare const PROGRESS_LATEST_MIN = 24;
 /** Targets rendered per widget; the rest become "+N more". */
 export declare const MAX_PROGRESS_TARGETS = 5;
 /** Coalescing window for token-level updates. */
@@ -129,6 +157,7 @@ export declare class DelegateProgressReducer {
     private activeTool;
     private lastTool;
     private code;
+    private context;
     private waitMs;
     private updatedAt;
     private revision;
@@ -142,6 +171,20 @@ export declare class DelegateProgressReducer {
         code?: string;
         waitMs?: number;
         generation?: number;
+    }): void;
+    /**
+     * Merge one context observation.
+     *
+     * `tokens: null` means "unknown again" (pi says so after a compaction, and the
+     * next assistant turn refills it), while `undefined` means "leave it alone".
+     * A known `contextWindow` is never dropped by a later partial update and is
+     * never fabricated: a plugin provider without one simply stays window-less.
+     */
+    setContext(update: {
+        tokens?: number | null;
+        contextWindow?: number;
+        percent?: number | null;
+        estimated?: boolean;
     }): void;
     /** Drop buffered text and tool state (used when a new generation starts). */
     reset(extra?: {
@@ -180,6 +223,13 @@ export interface ProgressReporter {
     reset(extra?: {
         generation?: number;
     }): void;
+    /** Merge one context observation (see `DelegateProgressReducer.setContext`). */
+    setContext(update: {
+        tokens?: number | null;
+        contextWindow?: number;
+        percent?: number | null;
+        estimated?: boolean;
+    }): void;
 }
 export declare function createProgressReporter(target: string, options?: ProgressReporterOptions): ProgressReporter;
 export declare function progressPhaseLabel(phase: DelegatePhase): string;
@@ -203,6 +253,49 @@ export declare function progressElapsedMs(progress: TargetProgress, now: number)
  * employee names, tool names and failure codes all come from outside rteam.
  */
 export declare function describeTargetProgress(progress: TargetProgress): string;
+/** `999` / `12.3k` / `200k` / `1.2m`: compact token counts for a narrow row. */
+export declare function formatTokens(tokens: number): string;
+/** `6.2%` below 10%, whole percent above (`42%`, `100%`). */
+export declare function formatPercent(percent: number): string;
+/**
+ * `ctx 12.3k/200k 6.2%` / `ctx 12.3k` / `ctx ?/200k` / `ctx ?`.
+ *
+ * Never invents a window: a plugin provider without `contextWindow` shows tokens
+ * only (or `?`), and `~` marks a value estimated from assistant usage rather
+ * than reported by pi.
+ */
+export declare function describeContext(context: ContextProgress | undefined): string;
+/** What kind of content a `latest:` excerpt shows. */
+export type LatestExcerptKind = "text" | "tool" | "phase";
+export interface LatestExcerpt {
+    kind: LatestExcerptKind;
+    /** Sanitized, single-line, already truncated to the requested budget. */
+    text: string;
+}
+/**
+ * The short "what is it doing right now" excerpt every layout must show.
+ *
+ * Priority: the latest assistant text (tail: the newest words), then the tool
+ * action/result summary (never a command line, args, stderr or result body),
+ * then a plain phase word. `undefined` only for a target that has not started
+ * yet (`queued`/`starting`) or already settled without any text.
+ */
+export declare function describeLatestExcerpt(progress: TargetProgress, limit?: number): LatestExcerpt | undefined;
+/** Display form of an excerpt: text is quoted, tool/phase are shown as-is. */
+export declare function formatLatestExcerpt(excerpt: LatestExcerpt): string;
+/**
+ * The `latest:` row used by the detail layouts (1–3 targets).
+ *
+ * Here the running tool already has its own row (with its duration), so the
+ * excerpt shows the newest assistant text; when there is no text yet it falls
+ * back to that same tool row (merged, nothing repeated) or a phase word. The
+ * point is that every target always has a `latest:` line saying what it is
+ * doing.
+ */
+export declare function describeLatestLine(progress: TargetProgress, limit?: number, now?: number): {
+    text: string;
+    tool: boolean;
+} | undefined;
 /**
  * Rich one-line summary for the widget, without the target name:
  *

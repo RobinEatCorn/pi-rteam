@@ -1109,7 +1109,10 @@ test("a TUI delegate shows one progress row per target and clears it afterwards"
       delegateSleepMs: 5,
       progressFor: (target) => [
         progressSnapshot(target, "starting"),
-        progressSnapshot(target, "assistant", { text: `working on ${target}` }),
+        progressSnapshot(target, "assistant", {
+          text: `working on ${target}`,
+          context: { tokens: 12_345, contextWindow: 200_000, percent: 6.17 },
+        }),
         progressSnapshot(target, "tool", { activeTool: { name: "bash" } }),
         progressSnapshot(target, "done"),
       ],
@@ -1134,8 +1137,8 @@ test("a TUI delegate shows one progress row per target and clears it afterwards"
     assert.match(rendered, /rteam delegate · 2 targets · 00:00/);
     assert.match(rendered, /bob · running · gen 1 · 00:00/);
     assert.match(rendered, /carol · running · gen 1 · 00:00/);
-    assert.match(rendered, /^  > bash$/m);
-    assert.match(rendered, /^ {2}"working on bob"$/m);
+    assert.match(rendered, /^  latest: > bash$/m);
+    assert.match(rendered, /^ {2}latest: "working on bob"$/m);
 
     // Cleared in `finally`, and nothing about progress leaks into the result.
     assert.equal(fake.widgets.at(-1)?.lines, undefined);
@@ -1144,6 +1147,11 @@ test("a TUI delegate shows one progress row per target and clears it afterwards"
     assert.equal(payload.includes("rteam-delegate-progress"), false);
     assert.equal(payload.includes("tool: bash"), false);
     assert.equal(payload.includes("working on bob"), false);
+    // Context size and the excerpt stay display-only too.
+    assert.equal(payload.includes("ctx "), false);
+    assert.equal(payload.includes("12.3k"), false);
+    assert.equal(payload.includes("latest:"), false);
+    assert.equal(rendered.includes("ctx 12.3k/200k 6.2%"), true, "the widget does show it");
   } finally {
     workspace.cleanup();
   }

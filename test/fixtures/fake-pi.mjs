@@ -158,13 +158,29 @@ if (mode !== "rpc") {
     const value = Number(mode);
     return Number.isFinite(value) ? value : 1000;
   };
+  // FAKE_PI_CONTEXT_TOKENS_STEPS: comma-separated token counts returned by
+  // successive get_session_stats calls, so a test can watch the context grow
+  // while the child runs (the last value repeats).
+  let contextProbeCount = 0;
   const contextUsage = () => {
     const mode = process.env.FAKE_PI_CONTEXT_USAGE ?? "normal";
     if (mode === "missing") return undefined;
     const window = contextWindow() ?? 1000;
     if (mode === "null") return { tokens: null, contextWindow: window, percent: null };
     if (mode === "zero") return { tokens: 0, contextWindow: window, percent: 0 };
-    return { tokens: 18, contextWindow: window, percent: 1.8 };
+    const steps = (process.env.FAKE_PI_CONTEXT_TOKENS_STEPS ?? "")
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0)
+      .map((entry) => Number(entry))
+      .filter((value) => Number.isFinite(value));
+    let tokens = 18;
+    if (steps.length > 0) {
+      tokens = steps[Math.min(contextProbeCount, steps.length - 1)];
+      contextProbeCount += 1;
+    }
+    // Two decimals, so a fake 18/1000 reports a clean 1.8 like real providers do.
+    return { tokens, contextWindow: window, percent: Number(((tokens / window) * 100).toFixed(2)) };
   };
   const respond = (command, success, data, error) => {
     send({ type: "response", id: command.id, command: command.type, success, ...(data === undefined ? {} : { data }), ...(error === undefined ? {} : { error }) });
@@ -363,7 +379,8 @@ if (mode !== "rpc") {
           messageCount: readSessionEntries().length,
         });
         return;
-      case "get_session_stats":
+      case "get_session_stats": {
+        const usage = contextUsage();
         respond(command, true, {
           sessionFile: session,
           sessionId: "fake-session",
@@ -374,9 +391,10 @@ if (mode !== "rpc") {
           totalMessages: 2,
           tokens: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1, total: 18 },
           cost: 0.002,
-          ...(contextUsage() === undefined ? {} : { contextUsage: contextUsage() }),
+          ...(usage === undefined ? {} : { contextUsage: usage }),
         });
         return;
+      }
       case "set_auto_compaction":
         respond(command, true);
         return;

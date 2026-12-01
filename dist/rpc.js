@@ -234,8 +234,8 @@ export class RpcProcess {
         }
         return promise;
     }
-    async getState() {
-        const data = await this.send({ type: "get_state" });
+    async getState(options = {}) {
+        const data = await this.send({ type: "get_state" }, options);
         return responseData(data);
     }
     async getMessages() {
@@ -244,8 +244,8 @@ export class RpcProcess {
             return [];
         return data.messages;
     }
-    async getSessionStats() {
-        const data = await this.send({ type: "get_session_stats" });
+    async getSessionStats(options = {}) {
+        const data = await this.send({ type: "get_session_stats" }, options);
         return responseData(data);
     }
     async setAutoCompaction(enabled) {

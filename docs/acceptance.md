@@ -1164,8 +1164,8 @@ model's real `contextWindow`.
 > `plan/rteam-delegate-progress-report.md`.
 
 Scope: while `rteam delegate` runs, the parent TUI shows a rich per-target panel
-(phase, generation, elapsed, step/tool counters, current tool and the latest
-assistant text) and a footer overview. Progress is **display-only**: it must never reach the parent
+(phase, generation, elapsed, context size, step/tool counters, current tool and a
+`latest:` excerpt of the newest content) and a footer overview. Progress is **display-only**: it must never reach the parent
 conversation, the tool `content`, the tool `details`, or any session entry, and
 it must be a hard no-op outside the TUI.
 
@@ -1182,7 +1182,7 @@ npm run acceptance
 | Command | Result | Notes |
 |---|---|---|
 | `npm run typecheck` | ✅ | no diagnostics |
-| `npx tsx --test test/*.test.ts` | ✅ 299/299 | +44 over the 255 baseline |
+| `npx tsx --test test/*.test.ts` | ✅ 310/310 | +55 over the 255 baseline |
 | `npm run compile` | ✅ | `dist/` rebuilt from `src/` |
 | `npm run check-dist` | ✅ | `dist/` matches a clean build |
 | `npm run acceptance` | ✅ | typecheck + tests + compile + CLI smoke |
@@ -1212,6 +1212,14 @@ What the new tests pin down:
 | parent session | a delegate run calls `appendEntry` **0** times (progress is display-only) |
 | result integrity | the final tool `content`/`details` contain no progress text, no widget key and no `uiWarnings` from progress; a throwing `onProgress` still returns the same result |
 | rich e2e | two assistant turns + two tool calls through `fake-pi` end at `step 2 · tools 2`, `endedAt >= startedAt`, and the final answer stays visible as the single target's text row |
+| context formatting | `ctx 12.3k/200k 6.2%`, `ctx 12.3k` (no window), `ctx ?/200k` (tokens unknown), `ctx ?` (nothing known), `ctx ~900` (estimate) — a window is never fabricated (no 128000 fallback) |
+| context merge | `tokens: null` from pi clears the stale number but keeps the window; a partial update never drops a known window; a generation restart keeps the window and forgets the tokens |
+| context estimate | a `message_end` usage becomes `tokens = totalTokens`, else `input+output+cacheRead+cacheWrite`, marked `estimated`; all-zero usage means "no information", and a user message never touches it |
+| context polling | `fake-pi` reports 1200 → 3400 → 5600 tokens during one delegate: the snapshots carry growing, pi-reported values with `estimated: false`, and the final widget shows `ctx 5.6k/200k 2.8%` |
+| no window | with `FAKE_PI_CONTEXT_USAGE=missing` and `FAKE_PI_CONTEXT_WINDOW=missing` the row shows `ctx ~18` only: no slash, no invented denominator |
+| latest excerpt | text tail (≤80 chars, ANSI/C0 stripped, redacted) → tool action/result (`> read src/parser.ts`, `· bash error`, never a command line) → phase word (`compacting`, `waiting for the employee lock`) |
+| latest in every layout | 1/2/3/4/5-target layouts each show context + a `latest:` item per target; the compact row drops `gen`/`s t`/`idle` first and never the context or the excerpt (≥24 chars) |
+| ticker + context | advancing the clock and firing the ticker repaints elapsed without losing the last known `ctx` value |
 | RPC isolation | `RpcProcess.onEvent` exceptions are recorded in `eventCallbackErrors`, never in `uiWarnings`, and never interrupt stdout handling |
 
 ### 16.2 Fake-pi evidence (headless, no TUI)
@@ -1258,6 +1266,9 @@ The fake child's `bash` args (`echo TOPSECRET-COMMAND`) and result
 | 10 | Nested delegate | ⏳ pending | Parent shows only the direct child's `tool: rteam` activity (no recursion) |
 | 11 | Long answer from one target | ⏳ pending | The complete last message is visible above the editor (several wrapped lines), nothing is cut mid-sentence |
 | 12 | Silent child (long `bash`) | ⏳ pending | Elapsed, tool duration and `idle` keep ticking once per second without new events |
+| 13 | Real context numbers | ⏳ pending | `ctx` matches `rteam status` `CONTEXT` for the same employee/session after the run |
+| 14 | Plugin provider without a window | ⏳ pending | Row shows `ctx 12.3k` or `ctx ?` (never `/128000`), and `rteam status` shows `-` + the `model-context-window-missing` warning |
+| 15 | Five targets on a narrow terminal | ⏳ pending | Every row still contains `ctx` + the current tool + a `latest:` excerpt; nothing is dropped |
 
 ### 16.4 Boundaries and known gaps
 
@@ -1279,6 +1290,19 @@ The fake child's `bash` args (`echo TOPSECRET-COMMAND`) and result
   remain.
 - **Physical lines ≠ array entries.** pi renders each array entry as a `Text`
   component that word-wraps, so "≤10 entries" does not mean "≤10 screen lines".
+- **The context number is a snapshot, and sometimes an estimate.** It is pi's own
+  projection when `get_session_stats` answers; otherwise it comes from the last
+  assistant usage and is marked `~`. Either way it steps once per turn, and after a
+  compaction it is briefly unknown (`ctx ?/200k`) instead of showing the
+  pre-compaction size.
+- **Polling `get_session_stats` mid-run is source-verified, not live-verified.** In
+  pi 1.7.0 the RPC `prompt` handler starts the run without blocking the command
+  loop (`void session.prompt(...)` then `return undefined`) and
+  `getSessionStats()` is a synchronous projection (no agent lock, no model call).
+  The fake-pi e2e test interleaves the polls with the child's events; a live
+  streaming probe against a local OpenAI-compatible stub was **not** achieved in
+  this environment (pi 1.7.0 aborted the stub's SSE stream), so manual item 13
+  stays ⏳.
 - **A mid-run abort surfaced a pre-existing `PromiseRejectionHandledWarning`**
   inside `runSupervisedPrompt`'s waiter bookkeeping under `node:test` (a plain
   `RpcProcess.promptAndSettle` abort is clean, and no warning is emitted outside

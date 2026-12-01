@@ -1091,23 +1091,36 @@ directory; a hard SIGKILL can leave one behind.
 ### Live delegate progress (TUI only)
 
 While `delegate` runs, the **interactive TUI** shows a panel above the editor with
-a rich per-target summary and a footer overview:
+a rich per-target summary, the child's context size, what it is doing right now,
+and a footer overview:
 
 ```text
 rteam delegate · 1 target · 02:14
-  bob · running · gen 1 · 02:14 · step 7 · tools 6
+  bob · running · gen 1 · 02:14 · ctx 12.3k/200k 6.2% · step 7 · tools 6
   > read src/parser.ts (00:42)
   "I traced the failure to the re-entrancy guard in parseExpression(): the operator loop resets this.pos before the nested group consumes the closing paren twice. Fix: snapshot pos, restore it on failure. Regression test added and the suite is green."
 rteam: 1 delegate · 02:14 · bob running
 ```
 
 ```text
+rteam delegate · 3 targets · 02:14
+  bob · running · gen 1 · 02:14 · ctx 12.3k/200k 6.2% · step 7 · tools 6
+  > read src/parser.ts (00:42)
+  latest: "…operator loop resets this.pos before the nested group consumes the paren twice."
+  carol · running · gen 1 · 00:11 · ctx 4.3k/200k 2.2% · step 2 · tools 1
+  latest: > edit src/tokenizer.ts (00:08)
+  dave · queued · gen 1 · 00:00 · ctx ?/200k
+  latest: waiting for the employee lock
+rteam: 3 delegates · 02:14 · bob running, carol running, dave queued
+```
+
+```text
 rteam delegate · 5 targets · 02:14
-  bob    running · gen 1 · 02:14 · step 7 · tools 6 · idle 00:02 · > read src/parser.ts (00:42) · "…parser.test.ts."
-  carol  running · gen 1 · 00:11 · step 2 · tools 1 · > edit src/tokenizer.ts (00:08)
-  dave   running · gen 1 · 00:04 · step 1 · tools 0
-  erin   queued · gen 1 · 00:00
-  frank  queued · gen 1 · 00:00
+  bob    running · 02:14 · s7 t6 · ctx 12.3k/200k 6.2% · > read src/parser.ts (00:42)
+  carol  running · 00:11 · s2 t1 · ctx 4.3k/200k 2.2% · > edit src/tokenizer.ts (00:08)
+  dave   running · 00:04 · s1 t0 · ctx 51.2k/200k 26% · > bash (00:03)
+  erin   queued · 00:00 · ctx ?/200k · waiting for the employee lock
+  frank  queued · 00:00 · ctx ? · launching pi
 rteam: 5 delegates · 02:14 · bob running, carol running, dave running, +2 more
 ```
 
@@ -1118,12 +1131,36 @@ What each part means:
 | `running` / `queued` / `thinking` / `compacting` / `restarting` / `settling` / `done` / `failed [CODE]` / `aborted` | current phase of that target |
 | `gen N` | employee generation (bumped by compaction/handoff restarts) |
 | `02:14` | elapsed time for this target (`MM:SS`, or `H:MM:SS`); frozen once it settles |
+| `ctx 12.3k/200k 6.2%` | the **child's** context size, out of its model's window |
+| `ctx 12.3k` | context size known, window unknown (plugin provider without `contextWindow`) |
+| `ctx ~12.3k` | `~` marks an **estimate** derived from the last assistant message's usage |
+| `ctx ?` / `ctx ?/200k` | tokens (and/or window) not known yet — never a made-up number |
 | `step N` | assistant messages started so far (one per assistant turn segment) |
-| `tools N` | `tool_execution_start` events so far |
+| `tools N` | `tool_execution_start` events so far (`s7 t6` in the compact row) |
 | `idle 00:02` | time since the last child event, shown when a target has been quiet ≥1s |
 | `> read src/parser.ts (00:42)` | the tool running right now plus how long it has been running |
 | `· bash ok (00:12)` | the last finished tool (when nothing is running) |
-| `"…"` | the latest assistant text — never reasoning, never tool output |
+| `latest: "…"` | short excerpt of the newest assistant text (≤80 chars, tail kept) |
+| `latest: > read src/parser.ts (00:42)` | no text yet: the excerpt falls back to the tool |
+| `"…"` (own row, 1 target only) | the **complete** latest assistant text |
+
+Where the context numbers come from (and why they can lag):
+
+- rteam polls the child over RPC with `get_session_stats()` — once when the run
+  starts, after every completed turn, and once more before the target settles.
+  That is pi's own projection, so the number matches what `rteam status` shows for
+  the same session.
+- If pi cannot answer (a plugin provider that omits `contextWindow`, or the
+  command fails), rteam falls back to `get_state().model.contextWindow` for the
+  window and to the last assistant message's usage for the tokens
+  (`totalTokens`, or `input + output + cacheRead + cacheWrite` — the same formula
+  pi uses). That number is marked with `~` because it omits pi's estimate of the
+  messages after the last assistant turn.
+- rteam **never** invents a window (no 128000 default) and never borrows one from
+  another model. A model without a window shows `ctx 12.3k` or `ctx ?`.
+- Tokens only change when a turn completes, so expect the value to step per turn.
+  After a compaction the number is briefly unknown (`ctx ?/200k`) until the next
+  assistant message; the last known value is never shown as if it were current.
 
 Layout and limits:
 
@@ -1131,10 +1168,12 @@ Layout and limits:
   not cut by rteam — only flattened to one line, stripped of ANSI/control
   characters and best-effort redacted. pi word-wraps that row to the terminal
   width, so a long message occupies several screen lines.
-- **2–3 targets**: a three-row block each (summary / tool / text tail, tail
-  budget ~100 chars).
-- **4–5 targets**: one compact row each; the text tail gets whatever width is left
-  on the row (and is dropped if less than ~20 chars remain).
+- **2–3 targets**: three rows each — summary (with `ctx`), the running tool with its
+  duration, and a `latest:` excerpt. When the tool *is* the newest content, the
+  tool and the excerpt share one row so nothing is repeated.
+- **4–5 targets**: one compact row each, always containing the context, what the
+  target is doing and the `latest:` excerpt; `gen`/`s t`/`idle` are dropped first
+  when the row gets tight.
 - **More than 5**: the first five rows plus `+N more`.
 - The widget never exceeds **10 array entries** (pi's `MAX_WIDGET_LINES`); rteam
   trims rather than letting pi drop rows.
@@ -1150,6 +1189,10 @@ Behavior:
 - **Live without events.** A 1 s ticker repaints elapsed / tool duration / idle so
   the panel never looks frozen (a long `bash` run emits nothing for minutes). The
   ticker stops once every target has settled and is cancelled on cleanup.
+- **Cheap context polling.** `get_session_stats` is safe while a child runs: pi
+  starts the prompt without blocking its RPC loop, and the handler is a
+  synchronous projection over the session (no agent lock, no model call). Polls
+  are coalesced, so a burst of turns cannot queue them up.
 - **Only safe content.** Rows are stripped of ANSI/control characters, collapsed to
   one line and scanned for common token shapes. `bash` command lines, tool
   arguments, tool results, stderr and reasoning are never shown; `read`/`edit` show

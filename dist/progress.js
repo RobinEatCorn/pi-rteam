@@ -16,6 +16,12 @@ export const PROGRESS_TEXT_LIMIT = 100;
 export const PROGRESS_WIDGET_MAX_LINES = 10;
 /** Up to this many targets get a three-row detail block; more get one row each. */
 export const PROGRESS_DETAIL_TARGETS = 3;
+/** Default budget for the `latest:` excerpt (60–100 range). */
+export const PROGRESS_LATEST_LIMIT = 80;
+/** The excerpt is never squeezed below this, so "what is it doing" always shows. */
+export const PROGRESS_LATEST_MIN = 24;
+/** Upper bound used when a compact row has spare room. */
+const PROGRESS_LATEST_MAX = 100;
 /**
  * Memory guard for the assistant buffer. Display never truncates below this,
  * and the counter documents the only bound we apply to the full text.
@@ -119,6 +125,31 @@ function stringField(record, key) {
 function numberOf(value) {
     return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
+/** A finite, non-negative integer or `undefined`. */
+function saneCount(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+        return undefined;
+    return Math.round(value);
+}
+function sanePercent(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+        return undefined;
+    return Math.min(100, value);
+}
+/**
+ * Context tokens of one assistant message, mirroring pi's
+ * `calculateContextTokens(usage)`.
+ */
+function usageTokenCount(usage) {
+    if (!isRecord(usage))
+        return undefined;
+    const total = numberOf(usage.totalTokens);
+    if (total !== undefined && total > 0)
+        return Math.round(total);
+    const parts = [numberOf(usage.input), numberOf(usage.output), numberOf(usage.cacheRead), numberOf(usage.cacheWrite)];
+    const sum = parts.reduce((acc, part) => acc + (part ?? 0), 0);
+    return sum > 0 ? Math.round(sum) : undefined;
+}
 /** Newline-joined text blocks of an assistant message (authoritative content). */
 function assistantTextOf(message) {
     const content = message.content;
@@ -156,6 +187,7 @@ export class DelegateProgressReducer {
     activeTool;
     lastTool;
     code;
+    context;
     waitMs;
     updatedAt;
     revision = 0;
@@ -189,11 +221,54 @@ export class DelegateProgressReducer {
         }
         this.touch();
     }
+    /**
+     * Merge one context observation.
+     *
+     * `tokens: null` means "unknown again" (pi says so after a compaction, and the
+     * next assistant turn refills it), while `undefined` means "leave it alone".
+     * A known `contextWindow` is never dropped by a later partial update and is
+     * never fabricated: a plugin provider without one simply stays window-less.
+     */
+    setContext(update) {
+        const current = this.context ?? {};
+        const tokens = update.tokens === undefined
+            ? current.tokens
+            : update.tokens === null
+                ? undefined
+                : saneCount(update.tokens);
+        const contextWindow = update.contextWindow === undefined
+            ? current.contextWindow
+            : (saneCount(update.contextWindow) ?? current.contextWindow);
+        // The percentage is always derived (or taken from the caller in this very
+        // update), never inherited: a stale percentage would misreport new tokens.
+        let percent = update.percent === undefined || update.percent === null ? undefined : sanePercent(update.percent);
+        if (percent === undefined && tokens !== undefined && contextWindow !== undefined) {
+            percent = sanePercent((tokens / contextWindow) * 100);
+        }
+        // "Unknown tokens" also means "unknown percentage and unknown provenance".
+        const estimated = tokens === undefined ? undefined : (update.estimated ?? current.estimated);
+        const next = {
+            ...(tokens === undefined ? {} : { tokens }),
+            ...(contextWindow === undefined ? {} : { contextWindow }),
+            ...(percent === undefined ? {} : { percent }),
+            ...(estimated === undefined ? {} : { estimated }),
+        };
+        const unchanged = current.tokens === next.tokens &&
+            current.contextWindow === next.contextWindow &&
+            current.percent === next.percent &&
+            current.estimated === next.estimated;
+        this.context = next.tokens === undefined && next.contextWindow === undefined ? undefined : next;
+        if (!unchanged)
+            this.touch();
+    }
     /** Drop buffered text and tool state (used when a new generation starts). */
     reset(extra = {}) {
         this.blocks.clear();
         this.activeTool = undefined;
         this.lastTool = undefined;
+        // A generation restart follows a compaction, so the previous context size is
+        // meaningless; the window is a model property and stays.
+        this.setContext({ tokens: null, estimated: false });
         if (extra.generation !== undefined)
             this.generation = extra.generation;
         this.touch();
@@ -255,6 +330,7 @@ export class DelegateProgressReducer {
             steps: this.steps,
             tools: this.tools,
             ...(this.endedAt === undefined ? {} : { endedAt: this.endedAt }),
+            ...(this.context === undefined ? {} : { context: { ...this.context } }),
             ...(this.activeTool === undefined ? {} : { activeTool: { ...this.activeTool } }),
             ...(this.lastTool === undefined ? {} : { lastTool: { ...this.lastTool } }),
             ...(this.code === undefined ? {} : { code: this.code }),
@@ -294,6 +370,15 @@ export class DelegateProgressReducer {
         const message = event.message;
         if (!isRecord(message) || message.role !== "assistant")
             return;
+        // Fallback for context size: pi's own projection may be unavailable (plugin
+        // provider, or a failed `get_session_stats`), but every assistant message
+        // carries usage. `calculateContextTokens` in pi is
+        // `totalTokens || input + output + cacheRead + cacheWrite`, which is exactly
+        // what we mirror here — minus pi's trailing-message estimate, hence
+        // `estimated: true` (the next successful poll upgrades it).
+        const usageTokens = usageTokenCount(message.usage);
+        if (usageTokens !== undefined)
+            this.setContext({ tokens: usageTokens, estimated: true });
         const text = assistantTextOf(message);
         this.blocks.clear();
         if (text.length > 0) {
@@ -372,6 +457,10 @@ export function createProgressReporter(target, options = {}) {
         },
         reset(extra) {
             reducer.reset(extra);
+            emit();
+        },
+        setContext(update) {
+            reducer.setContext(update);
             emit();
         },
     };
@@ -480,6 +569,110 @@ export function describeTargetProgress(progress) {
             return progress.phase;
     }
 }
+/** `999` / `12.3k` / `200k` / `1.2m`: compact token counts for a narrow row. */
+export function formatTokens(tokens) {
+    if (!Number.isFinite(tokens) || tokens < 0)
+        return "?";
+    if (tokens < 1000)
+        return String(Math.round(tokens));
+    if (tokens < 1_000_000)
+        return `${scale(tokens / 1000)}k`;
+    return `${scale(tokens / 1_000_000)}m`;
+}
+function scale(value) {
+    // One decimal below 100 (12.3k), whole numbers above (200k).
+    return value < 100 ? String(Math.round(value * 10) / 10) : String(Math.round(value));
+}
+/** `6.2%` below 10%, whole percent above (`42%`, `100%`). */
+export function formatPercent(percent) {
+    if (!Number.isFinite(percent) || percent < 0)
+        return "?";
+    const clamped = Math.min(100, percent);
+    return clamped < 10 ? `${Math.round(clamped * 10) / 10}%` : `${Math.round(clamped)}%`;
+}
+/**
+ * `ctx 12.3k/200k 6.2%` / `ctx 12.3k` / `ctx ?/200k` / `ctx ?`.
+ *
+ * Never invents a window: a plugin provider without `contextWindow` shows tokens
+ * only (or `?`), and `~` marks a value estimated from assistant usage rather
+ * than reported by pi.
+ */
+export function describeContext(context) {
+    const tokens = context?.tokens;
+    const window = context?.contextWindow;
+    if (tokens === undefined && window === undefined)
+        return "ctx ?";
+    const tokenLabel = tokens === undefined ? "?" : `${context?.estimated === true ? "~" : ""}${formatTokens(tokens)}`;
+    if (window === undefined)
+        return `ctx ${tokenLabel}`;
+    // Derive the percentage when the source only gave tokens + window.
+    const percent = context?.percent ?? (tokens === undefined || window <= 0 ? undefined : (tokens / window) * 100);
+    const percentLabel = percent === undefined ? "" : ` ${formatPercent(percent)}`;
+    return `ctx ${tokenLabel}/${formatTokens(window)}${percentLabel}`;
+}
+/**
+ * The short "what is it doing right now" excerpt every layout must show.
+ *
+ * Priority: the latest assistant text (tail: the newest words), then the tool
+ * action/result summary (never a command line, args, stderr or result body),
+ * then a plain phase word. `undefined` only for a target that has not started
+ * yet (`queued`/`starting`) or already settled without any text.
+ */
+export function describeLatestExcerpt(progress, limit = PROGRESS_LATEST_LIMIT) {
+    if (progress.phase === "tool" && progress.activeTool !== undefined) {
+        const name = sanitizeProgressText(progress.activeTool.name, 40);
+        const summary = progress.activeTool.summary === undefined ? "" : ` ${sanitizeProgressText(progress.activeTool.summary, 60)}`;
+        return { kind: "tool", text: truncateHead(`> ${name}${summary}`, limit) };
+    }
+    if (progress.phase === "tool_result" && progress.lastTool !== undefined) {
+        const status = progress.lastTool.ok ? "ok" : "error";
+        return { kind: "tool", text: truncateHead(`· ${sanitizeProgressText(progress.lastTool.name, 40)} ${status}`, limit) };
+    }
+    if (progress.text.length > 0)
+        return { kind: "text", text: tailProgressText(progress.text, limit) };
+    switch (progress.phase) {
+        case "thinking":
+            return { kind: "phase", text: "thinking" };
+        case "compacting":
+            return { kind: "phase", text: "compacting" };
+        case "restarting":
+            return { kind: "phase", text: `restarting (generation ${progress.generation})` };
+        case "settling":
+            return { kind: "phase", text: "settling" };
+        case "queued":
+            return { kind: "phase", text: "waiting for the employee lock" };
+        case "starting":
+            return { kind: "phase", text: "launching pi" };
+        default:
+            // done / failed / aborted without text: the summary row already says it.
+            return undefined;
+    }
+}
+/** Display form of an excerpt: text is quoted, tool/phase are shown as-is. */
+export function formatLatestExcerpt(excerpt) {
+    return excerpt.kind === "text" ? `"${excerpt.text}"` : excerpt.text;
+}
+/**
+ * The `latest:` row used by the detail layouts (1–3 targets).
+ *
+ * Here the running tool already has its own row (with its duration), so the
+ * excerpt shows the newest assistant text; when there is no text yet it falls
+ * back to that same tool row (merged, nothing repeated) or a phase word. The
+ * point is that every target always has a `latest:` line saying what it is
+ * doing.
+ */
+export function describeLatestLine(progress, limit = PROGRESS_LATEST_LIMIT, now = progress.updatedAt) {
+    if (progress.text.length > 0) {
+        return { text: `latest: "${tailProgressText(progress.text, limit)}"`, tool: false };
+    }
+    const activity = describeToolActivity(progress, now);
+    if (activity !== undefined)
+        return { text: `latest: ${activity}`, tool: true };
+    const excerpt = describeLatestExcerpt(progress, limit);
+    if (excerpt === undefined)
+        return undefined;
+    return { text: `latest: ${formatLatestExcerpt(excerpt)}`, tool: false };
+}
 /**
  * Rich one-line summary for the widget, without the target name:
  *
@@ -501,6 +694,7 @@ export function describeTargetSummary(progress, now) {
     }
     parts.push(`gen ${progress.generation}`);
     parts.push(formatClock(progressElapsedMs(progress, now)));
+    parts.push(describeContext(progress.context));
     if (progress.steps > 0 || progress.tools > 0) {
         parts.push(`step ${progress.steps}`);
         parts.push(`tools ${progress.tools}`);
@@ -575,38 +769,100 @@ function targetLabels(targets) {
         return occurrence === 1 ? key : `${key} #${occurrence}`;
     });
 }
-/** Rows for one target in the detailed (1–3 targets) layout. */
+/**
+ * Rows for one target in the detailed (1–3 targets) layout.
+ *
+ *   `<name> · running · gen 1 · 02:14 · ctx 12.3k/200k 6.2% · step 7 · tools 6`
+ *   `> read src/parser.ts (00:42)`
+ *   `latest: "…re-entrancy guard in parseExpression…"`
+ *
+ * A single target additionally gets the **complete** assistant text row (`full`),
+ * in which case the short excerpt would only repeat it and is skipped.
+ */
 function detailRows(progress, label, now, full) {
     const rows = [truncateHead(`  ${label} · ${describeTargetSummary(progress, now)}`, PROGRESS_LINE_LIMIT)];
-    const tool = describeToolActivity(progress, now);
-    if (tool !== undefined)
-        rows.push(truncateHead(`  ${tool}`, PROGRESS_LINE_LIMIT));
-    const text = describeTextLine(progress, full);
-    // Text rows are never truncated: pi word-wraps them.
-    if (text !== undefined)
-        rows.push(`  ${text}`);
+    if (full) {
+        const tool = describeToolActivity(progress, now);
+        if (tool !== undefined)
+            rows.push(truncateHead(`  ${tool}`, PROGRESS_LINE_LIMIT));
+        const text = describeTextLine(progress, true);
+        // Text rows are never truncated: pi word-wraps them.
+        if (text !== undefined)
+            rows.push(`  ${text}`);
+        return rows;
+    }
+    // 2–3 targets share the budget: exactly one excerpt row per target, always
+    // present. When the tool *is* the latest content the row carries its duration,
+    // so nothing is repeated.
+    const latest = describeLatestLine(progress, PROGRESS_LATEST_LIMIT, now);
+    if (latest === undefined)
+        return rows;
+    if (!latest.tool) {
+        const tool = describeToolActivity(progress, now);
+        if (tool !== undefined)
+            rows.push(truncateHead(`  ${tool}`, PROGRESS_LINE_LIMIT));
+    }
+    rows.push(truncateHead(`  ${latest.text}`, PROGRESS_LINE_LIMIT));
     return rows;
 }
 /**
  * One row for one target in the compact (4+ targets) layout.
  *
- * The text tail is budgeted to the room that is actually left on the row, so a
- * long summary never squeezes the newest words out or forces a second, double
- * truncation (`"…n (292/292) and the…"`).
+ *   `bob   running · 02:14 · s7 t6 · ctx 12.3k/200k 6.2% · > read src/parser.ts (00:42)`
+ *   `carol editing · 00:03 · s2 t1 · ctx 4.3k/200k 2.2% · "…editing the tokenizer now"`
+ *
+ * Context and a "what is it doing" item are **required**; only the metrics
+ * (`gen`, `s/t`, `idle`) are optional, and they are dropped first when the row
+ * gets tight. The excerpt keeps whatever width is left, never below
+ * `PROGRESS_LATEST_MIN`.
  */
 function compactRow(progress, label, now, nameWidth) {
-    const parts = [`  ${padTargetName(label, nameWidth)}  ${describeTargetSummary(progress, now)}`];
-    const tool = describeToolActivity(progress, now);
-    if (tool !== undefined)
-        parts.push(tool);
-    const base = parts.join(" · ");
-    if (progress.text.length > 0) {
-        // " · " + the two quotes around the text.
-        const room = PROGRESS_LINE_LIMIT - Array.from(base).length - 5;
-        if (room >= 20)
-            parts.push(`"${tailProgressText(progress.text, room)}"`);
+    const head = `  ${padTargetName(label, nameWidth)} ${progressPhaseLabel(progress.phase)}`;
+    const elapsed = formatClock(progressElapsedMs(progress, now));
+    const context = describeContext(progress.context);
+    const metricsBefore = [];
+    if (progress.generation > 1)
+        metricsBefore.push(`gen ${progress.generation}`);
+    const metricsAfter = [];
+    if (progress.steps > 0 || progress.tools > 0)
+        metricsAfter.push(`s${progress.steps} t${progress.tools}`);
+    if (!isTerminalPhase(progress.phase) && progress.phase !== "queued" && progress.phase !== "starting") {
+        const idle = now - progress.updatedAt;
+        if (Number.isFinite(idle) && idle >= 10_000)
+            metricsAfter.push(`idle ${formatClock(idle)}`);
     }
-    return truncateHead(parts.join(" · "), PROGRESS_LINE_LIMIT);
+    const separator = " · ";
+    const assemble = (withMetrics) => [
+        head,
+        ...(withMetrics ? metricsBefore : []),
+        elapsed,
+        ...(withMetrics ? metricsAfter : []),
+        context,
+    ].join(separator);
+    // A running/last tool keeps its duration here; otherwise the excerpt is the
+    // latest assistant text (or a phase word). Never both: the row is one line.
+    const activity = describeToolActivity(progress, now);
+    const excerpt = describeLatestExcerpt(progress, PROGRESS_LATEST_MAX);
+    const useActivity = activity !== undefined && (excerpt === undefined || excerpt.kind === "tool");
+    if (!useActivity && excerpt === undefined)
+        return truncateHead(assemble(true), PROGRESS_LINE_LIMIT);
+    const quoted = !useActivity && excerpt?.kind === "text";
+    const overhead = separator.length + (quoted ? 2 : 0) + PROGRESS_LATEST_MIN;
+    let base = assemble(true);
+    if (Array.from(base).length + overhead > PROGRESS_LINE_LIMIT)
+        base = assemble(false);
+    if (Array.from(base).length + overhead > PROGRESS_LINE_LIMIT) {
+        base = [head, elapsed, context].join(separator);
+    }
+    const room = PROGRESS_LINE_LIMIT - Array.from(base).length - separator.length - (quoted ? 2 : 0);
+    if (useActivity && activity !== undefined) {
+        return truncateHead(`${base}${separator}${truncateHead(activity, Math.max(PROGRESS_LATEST_MIN, room))}`, PROGRESS_LINE_LIMIT);
+    }
+    const budget = Math.max(PROGRESS_LATEST_MIN, Math.min(PROGRESS_LATEST_MAX, room));
+    const trimmed = describeLatestExcerpt(progress, budget) ?? excerpt;
+    if (trimmed === undefined)
+        return truncateHead(base, PROGRESS_LINE_LIMIT);
+    return truncateHead(`${base}${separator}${formatLatestExcerpt(trimmed)}`, PROGRESS_LINE_LIMIT);
 }
 /** Whole-call wall clock: from the earliest target start to now (or its end). */
 function headerElapsed(targets, now) {

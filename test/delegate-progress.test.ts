@@ -11,13 +11,20 @@ import {
   DelegateProgressRegistry,
   delegationSlot,
   MAX_PROGRESS_TARGETS,
+  PROGRESS_LATEST_MIN,
   PROGRESS_LINE_LIMIT,
   PROGRESS_TEXT_LIMIT,
   PROGRESS_WIDGET_MAX_LINES,
+  describeContext,
+  describeLatestExcerpt,
+  describeLatestLine,
   describeTargetSummary,
   describeToolActivity,
   describeTextLine,
   formatClock,
+  formatLatestExcerpt,
+  formatPercent,
+  formatTokens,
   progressElapsedMs,
   PROGRESS_STATUS_KEY_PREFIX,
   PROGRESS_WIDGET_KEY_PREFIX,
@@ -261,8 +268,9 @@ test("the widget caps at ten lines, five targets and adds +N more", () => {
   assert.equal(lines.length, 1 + MAX_PROGRESS_TARGETS + 1);
   assert.equal(lines.length <= PROGRESS_WIDGET_MAX_LINES, true);
   assert.match(lines[0] ?? "", /^rteam delegate · 7 targets · 00:00$/);
-  // Zero counters are omitted; the running tool keeps its own duration.
-  assert.match(lines[1] ?? "", /t0 +running · gen 1 · 00:00 · > bash \(00:00\)/);
+  // Zero counters and an unknown context are still shown; the running tool keeps
+  // its own duration.
+  assert.match(lines[1] ?? "", /t0 +running · 00:00 · ctx \? · > bash \(00:00\)/);
   assert.equal(lines[MAX_PROGRESS_TARGETS + 1], "  +2 more");
   // Every row is a single, width-limited line (no text rows in compact mode).
   for (const line of lines) {
@@ -288,9 +296,11 @@ test("duplicate targets keep separate rows instead of collapsing", () => {
   });
   registry.begin(["bob", "bob"]);
   const seeded = ui.widgets.at(-1)?.lines ?? [];
-  assert.equal(seeded.length, 3, "two rows for the same employee");
-  assert.match(seeded[1] ?? "", /bob · queued · gen 1 · 00:00/);
-  assert.match(seeded[2] ?? "", /bob #2 · queued · gen 1 · 00:00/);
+  assert.equal(seeded.length, 5, "header + summary+latest for each employee");
+  assert.match(seeded[1] ?? "", /bob · queued · gen 1 · 00:00 · ctx \?/);
+  assert.equal(seeded[2], "  latest: waiting for the employee lock");
+  assert.match(seeded[3] ?? "", /bob #2 · queued · gen 1 · 00:00 · ctx \?/);
+  assert.equal(seeded[4], "  latest: waiting for the employee lock");
 
   // The first delegation runs while the second is still queued.
   registry.update(
@@ -300,8 +310,9 @@ test("duplicate targets keep separate rows instead of collapsing", () => {
     }),
   );
   const rows = ui.widgets.at(-1)?.lines ?? [];
-  assert.match(rows[1] ?? "", /bob · running · gen 1 · 00:00/);
-  assert.match(rows[2] ?? "", /^  > bash \(00:00\)$/);
+  assert.match(rows[1] ?? "", /bob · running · gen 1 · 00:00 · ctx \?/);
+  // No assistant text yet: the tool merges into the always-present latest row.
+  assert.equal(rows[2], "  latest: > bash (00:00)");
   assert.match(rows[3] ?? "", /bob #2 · queued/);
 });
 
@@ -353,17 +364,18 @@ test("the registry paints immediately, coalesces text updates and flushes phase 
   registry.begin(["alice", "bob"]);
   assert.equal(ui.widgets.length, 1);
   const first = ui.widgets[0]?.lines ?? [];
-  assert.equal(first.length, 3, "header + one row per target");
-  assert.match(first[1] ?? "", /alice · queued · gen 1 · 00:00/);
-  assert.match(first[2] ?? "", /bob · queued · gen 1 · 00:00/);
+  assert.equal(first.length, 5, "header + summary+latest per target");
+  assert.match(first[1] ?? "", /alice · queued · gen 1 · 00:00 · ctx \?/);
+  assert.equal(first[2], "  latest: waiting for the employee lock");
+  assert.match(first[3] ?? "", /bob · queued · gen 1 · 00:00 · ctx \?/);
   assert.equal(ui.statuses[0]?.key, `${PROGRESS_STATUS_KEY_PREFIX}:call-42`);
   assert.equal(ui.widgets[0]?.key, `${PROGRESS_WIDGET_KEY_PREFIX}:call-42`);
 
   // queued → assistant is a phase change, so the first update paints at once.
   registry.update(snapshot("alice", "assistant", { text: "Reading" }));
   assert.equal(ui.widgets.length, 2);
-  assert.match(ui.widgets[1]?.lines?.[1] ?? "", /alice · running · gen 1 · 00:00/);
-  assert.match(ui.widgets[1]?.lines?.[2] ?? "", /^  "Reading"$/);
+  assert.match(ui.widgets[1]?.lines?.[1] ?? "", /alice · running · gen 1 · 00:00 · ctx \?/);
+  assert.equal(ui.widgets[1]?.lines?.[2], '  latest: "Reading"');
 
   // Within one phase, token-level updates are throttled into a single timer.
   registry.update(snapshot("alice", "assistant", { text: "Reading more" }));
@@ -372,15 +384,16 @@ test("the registry paints immediately, coalesces text updates and flushes phase 
   assert.equal(timers.size, 1, "bursts collapse into a single timer");
   timers.tick();
   assert.equal(ui.widgets.length, 3);
-  assert.match(ui.widgets[2]?.lines?.[2] ?? "", /^  "Reading more files"$/);
+  assert.equal(ui.widgets[2]?.lines?.[2], '  latest: "Reading more files"');
 
   // A phase change (tool start) repaints immediately, and the tool row is added
   // while the assistant text stays visible.
   registry.update(snapshot("alice", "tool", { text: "Reading more files", activeTool: { name: "bash" } }));
   assert.equal(ui.widgets.length, 4);
   assert.match(ui.widgets[3]?.lines?.[1] ?? "", /alice · running/);
-  assert.match(ui.widgets[3]?.lines?.[2] ?? "", /^  > bash/);
-  assert.match(ui.widgets[3]?.lines?.[3] ?? "", /^  "Reading more files"$/);
+  // The snapshot's activeTool has no `startedAt`, so no duration is appended.
+  assert.match(ui.widgets[3]?.lines?.[2] ?? "", /^  > bash$/);
+  assert.equal(ui.widgets[3]?.lines?.[3], '  latest: "Reading more files"');
   assert.equal(timers.size, 0);
 });
 
@@ -565,7 +578,9 @@ test("delegateEmployee forwards target-tagged progress and keeps the result unch
       assert.equal(Number.isInteger(entry.tools), true);
     }
     const widget = formatProgressWidget([final], { now: (final.endedAt ?? 0) + 1000 });
-    assert.match(widget[1] ?? "", /alice · done · gen 1 · \d\d:\d\d · step 2 · tools 2$/);
+    // pi's own projection (the fake reports 18 tokens of a 1k window), not the
+    // usage estimate, so there is no `~` marker.
+    assert.match(widget[1] ?? "", /alice · done · gen 1 · \d\d:\d\d · ctx 18\/1k 1\.8% · step 2 · tools 2$/);
     assert.equal(widget[2], '  "FINAL-TEXT"', "the final answer stays visible for a single target");
     // Raw tool args / results must never reach the progress channel.
     assert.equal(texts.includes("TOPSECRET"), false, texts);
@@ -802,7 +817,7 @@ test("single target: summary, tool row and the complete assistant text", () => {
   assert.equal(lines.length, 4);
   assert.ok(lines.length <= PROGRESS_WIDGET_MAX_LINES);
   assert.match(lines[0] ?? "", /^rteam delegate · 1 target · 00:49$/);
-  assert.match(lines[1] ?? "", /bob · running · gen 1 · 00:49 · step 1 · tools 2 · idle 00:07/);
+  assert.match(lines[1] ?? "", /bob · running · gen 1 · 00:49 · ctx \? · step 1 · tools 2 · idle 00:07/);
   assert.match(lines[2] ?? "", /^  > bash \(00:07\)$/, "bash never shows its command line");
   // The complete text is present in the widget data — no 100/120-char cut.
   assert.equal(lines[3], `  "${LONG_TEXT}"`);
@@ -827,11 +842,12 @@ test("the tool row and the latest assistant text are visible at the same time", 
   assert.equal(single[3], '  "Checking the parser now"');
 
   const pair = formatProgressWidget([snap, snapshot("carol", "queued")], { now: CLOCK + 5_000 });
-  assert.equal(pair.length, 1 + 3 + 1, "header + bob block + carol summary");
-  assert.match(pair[1] ?? "", /bob · running · gen 1 · 00:05 · step 2 · tools 3/);
+  assert.equal(pair.length, 1 + 3 + 2, "header + bob(summary/tool/latest) + carol(summary/latest)");
+  assert.match(pair[1] ?? "", /bob · running · gen 1 · 00:05 · ctx \? · step 2 · tools 3/);
   assert.match(pair[2] ?? "", /^  > read src\/parser\.ts \(00:05\)$/);
-  assert.match(pair[3] ?? "", /^  "Checking the parser now"$/);
+  assert.equal(pair[3], '  latest: "Checking the parser now"');
   assert.match(pair[4] ?? "", /carol · queued/);
+  assert.equal(pair[5], "  latest: waiting for the employee lock");
 });
 
 test("2 and 3 targets get detail blocks, 4 and 5 get one compact row each", () => {
@@ -845,7 +861,7 @@ test("2 and 3 targets get detail blocks, 4 and 5 get one compact row each", () =
 
   const two = formatProgressWidget([running("bob"), running("carol")], { now: CLOCK });
   assert.equal(two.length, 1 + 3 + 3);
-  assert.match(two[4] ?? "", /carol · running · gen 1 · 00:00 · step 4 · tools 6/);
+  assert.match(two[4] ?? "", /carol · running · gen 1 · 00:00 · ctx \? · step 4 · tools 6/);
   assert.ok(two.length <= PROGRESS_WIDGET_MAX_LINES);
 
   const three = formatProgressWidget([running("bob"), running("carol"), running("dave")], { now: CLOCK });
@@ -857,7 +873,7 @@ test("2 and 3 targets get detail blocks, 4 and 5 get one compact row each", () =
   });
   assert.equal(four.length, 5, "one compact row per target");
   for (const row of four) assert.ok(Array.from(row).length <= PROGRESS_LINE_LIMIT, row);
-  assert.match(four[1] ?? "", /bob +running · gen 1 · 00:00 · step 4 · tools 6 · > read src\/a\.ts \(00:00\)/);
+  assert.match(four[1] ?? "", /bob +running · 00:00 · s4 t6 · ctx \? · > read src\/a\.ts \(00:00\)/);
 
   const five = formatProgressWidget(
     ["a", "b", "c", "d", "e"].map((name) => running(name)),
@@ -916,14 +932,16 @@ test("elapsed, tool duration and idle advance with the ticker and no child event
   }
   const after = ui.widgets.at(-1)?.lines ?? [];
   assert.ok(ui.widgets.length > before, "the ticker repaints without any event");
-  assert.match(after[1] ?? "", /bob · running · gen 1 · 00:05 · step 3 · tools 1 · idle 00:05/);
-  assert.match(after[2] ?? "", /^  > bash \(00:05\)$/);
+  assert.match(after[1] ?? "", /bob · running · gen 1 · 00:05 · ctx \? · step 3 · tools 1 · idle 00:05/);
+  // Single target: the tool keeps its own row; there is no text yet.
+  assert.equal(after[2], "  > bash (00:05)");
+  assert.equal(after.length, 3);
 
   // The ticker stops once every target is terminal (elapsed is frozen)…
   registry.update(snapshot("bob", "done", { startedAt: 1000, endedAt: 6000, steps: 3, tools: 1 }));
   timers.tick();
   const settled = ui.widgets.at(-1)?.lines ?? [];
-  assert.match(settled[1] ?? "", /bob · done · gen 1 · 00:05 · step 3 · tools 1$/);
+  assert.match(settled[1] ?? "", /bob · done · gen 1 · 00:05 · ctx \? · step 3 · tools 1$/);
   assert.equal(settled[1]?.includes("idle"), false, "a terminal row has nothing to be idle about");
   const settledCalls = ui.widgets.length;
   clock.advance(10_000);
@@ -942,8 +960,8 @@ test("queued, compaction and restart are all visible in the rich rows", () => {
   reducer.setPhase("queued", { waitMs: 3000 });
   clock.advance(3000);
   let lines = formatProgressWidget([reducer.snapshot()], { now: clock.now() });
-  assert.match(lines[1] ?? "", /^  bob · queued · gen 1 · 00:03$/);
-  assert.equal(lines.length, 2, "a queued target has no tool/text rows");
+  assert.match(lines[1] ?? "", /^  bob · queued · gen 1 · 00:03 · ctx \?$/);
+  assert.equal(lines.length, 2, "a single queued target has no tool/text row");
 
   reducer.setPhase("compacting");
   lines = formatProgressWidget([reducer.snapshot()], { now: clock.now() });
@@ -954,7 +972,7 @@ test("queued, compaction and restart are all visible in the rich rows", () => {
   reducer.reset({ generation: 2 });
   reducer.setPhase("restarting", { generation: 2 });
   lines = formatProgressWidget([reducer.snapshot()], { now: clock.now() });
-  assert.match(lines[1] ?? "", /bob · restarting · gen 2 · 00:03/);
+  assert.match(lines[1] ?? "", /bob · restarting · gen 2 · 00:03 · ctx \?/);
   assert.equal(lines.length, 2, "the previous generation's text is gone");
 
   // Counters survive a restart: they describe the whole delegation.
@@ -976,7 +994,7 @@ test("a failed target keeps its code, counters and frozen elapsed time", () => {
   assert.equal(snap.endedAt, clock.now());
   clock.advance(60_000);
   const lines = formatProgressWidget([snap], { now: clock.now() });
-  assert.match(lines[1] ?? "", /^  bob · failed \[RPC_TIMEOUT\] · gen 1 · 01:31 · step 1 · tools 1$/);
+  assert.match(lines[1] ?? "", /^  bob · failed \[RPC_TIMEOUT\] · gen 1 · 01:31 · ctx \? · step 1 · tools 1$/);
   assert.equal(formatClock(progressElapsedMs(snap, clock.now())), "01:31", "elapsed stops at the failure");
 });
 
@@ -988,7 +1006,7 @@ test("summary, tool and text helpers keep the row contract", () => {
   assert.equal(formatClock(3_723_000), "1:02:03");
 
   const queued = snapshot("bob", "queued", { generation: 5 });
-  assert.equal(describeTargetSummary(queued, CLOCK), "queued · gen 5 · 00:00");
+  assert.equal(describeTargetSummary(queued, CLOCK), "queued · gen 5 · 00:00 · ctx ?");
   assert.equal(describeToolActivity(queued, CLOCK), undefined);
   assert.equal(describeTextLine(queued, true), undefined);
 
@@ -1006,4 +1024,355 @@ test("summary, tool and text helpers keep the row contract", () => {
   });
   assert.equal(describeToolActivity(evil, CLOCK), "> ba sh (00:00)");
   assert.equal(describeTextLine(evil, true), '"line1 red"');
+});
+
+// ------------------------------------------------- context size + latest excerpt
+
+test("context formatting: tokens, window, percent, estimate and unknown", () => {
+  assert.equal(formatTokens(999), "999");
+  assert.equal(formatTokens(1000), "1k");
+  assert.equal(formatTokens(12_345), "12.3k");
+  assert.equal(formatTokens(200_000), "200k");
+  assert.equal(formatTokens(1_234_567), "1.2m");
+  assert.equal(formatTokens(Number.NaN), "?");
+
+  assert.equal(formatPercent(6.1725), "6.2%");
+  assert.equal(formatPercent(42.4), "42%");
+  assert.equal(formatPercent(120), "100%");
+
+  assert.equal(describeContext(undefined), "ctx ?");
+  assert.equal(describeContext({}), "ctx ?");
+  assert.equal(describeContext({ tokens: 12_345 }), "ctx 12.3k");
+  assert.equal(describeContext({ contextWindow: 200_000 }), "ctx ?/200k");
+  assert.equal(describeContext({ tokens: 12_345, contextWindow: 200_000, percent: 6.17 }), "ctx 12.3k/200k 6.2%");
+  assert.equal(describeContext({ tokens: 12_345, contextWindow: 200_000 }), "ctx 12.3k/200k 6.2%");
+  // Estimated values are marked, never silently presented as pi's own numbers.
+  assert.equal(describeContext({ tokens: 900, estimated: true }), "ctx ~900");
+  assert.equal(describeContext({ tokens: 0, contextWindow: 1000, percent: 0 }), "ctx 0/1k 0%");
+});
+
+test("setContext merges without inventing a window and clears stale tokens", () => {
+  const reducer = reducerFor();
+  assert.equal(reducer.snapshot().context, undefined);
+
+  reducer.setContext({ contextWindow: 200_000 });
+  assert.deepEqual(reducer.snapshot().context, { contextWindow: 200_000 });
+
+  reducer.setContext({ tokens: 12_000, estimated: true });
+  assert.deepEqual(reducer.snapshot().context, {
+    tokens: 12_000,
+    contextWindow: 200_000,
+    percent: 6,
+    estimated: true,
+  });
+
+  // pi's own numbers replace the estimate and its percentage wins.
+  reducer.setContext({ tokens: 12_345, contextWindow: 200_000, percent: 6.1725, estimated: false });
+  assert.deepEqual(reducer.snapshot().context, {
+    tokens: 12_345,
+    contextWindow: 200_000,
+    percent: 6.1725,
+    estimated: false,
+  });
+
+  // After a compaction pi reports `tokens: null` / `percent: null`: unknown, not zero.
+  reducer.setContext({ tokens: null, percent: null });
+  assert.deepEqual(reducer.snapshot().context, { contextWindow: 200_000 });
+
+  // A partial update never drops a known window, and a bogus one is ignored.
+  reducer.setContext({ tokens: 500 });
+  reducer.setContext({ contextWindow: -1 });
+  assert.deepEqual(reducer.snapshot().context, { tokens: 500, contextWindow: 200_000, percent: 0.25 });
+
+  // Plugin provider without a window: tokens only, nothing fabricated.
+  const blind = reducerFor();
+  blind.setContext({ tokens: 4321, estimated: false });
+  assert.deepEqual(blind.snapshot().context, { tokens: 4321, estimated: false });
+  assert.equal(describeContext(blind.snapshot().context), "ctx 4.3k");
+  assert.equal(JSON.stringify(blind.snapshot().context).includes("128000"), false);
+});
+
+test("an assistant message_end fills context tokens from its usage", () => {
+  const reducer = reducerFor();
+  reducer.reduce({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { totalTokens: 18 } },
+  });
+  assert.deepEqual(reducer.snapshot().context, { tokens: 18, estimated: true });
+
+  // No totalTokens: mirror pi's `input + output + cacheRead + cacheWrite`.
+  const summed = reducerFor();
+  summed.reduce({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "done" }],
+      usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 5 },
+    },
+  });
+  assert.equal(summed.snapshot().context?.tokens, 155);
+  assert.equal(summed.snapshot().context?.estimated, true);
+
+  // All-zero usage is "no information", not zero tokens.
+  const zero = reducerFor();
+  zero.reduce({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "x" }], usage: { input: 0, output: 0 } },
+  });
+  assert.equal(zero.snapshot().context, undefined);
+
+  // A user message never touches the context estimate.
+  const user = reducerFor();
+  user.reduce({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "hi" }], usage: { totalTokens: 5 } } });
+  assert.equal(user.snapshot().context, undefined);
+});
+
+test("a generation restart drops the context tokens but keeps the window", () => {
+  const reducer = reducerFor();
+  reducer.setContext({ tokens: 50_000, contextWindow: 200_000 });
+  reducer.reset({ generation: 2 });
+  assert.deepEqual(reducer.snapshot().context, { contextWindow: 200_000 });
+  assert.equal(describeContext(reducer.snapshot().context), "ctx ?/200k");
+});
+
+test("the latest excerpt prefers text, then the tool, then a phase word", () => {
+  const text = snapshot("bob", "assistant", { text: "I am reading the parser to find the guard" });
+  const textExcerpt = describeLatestExcerpt(text);
+  assert.equal(textExcerpt?.kind, "text");
+  assert.equal(textExcerpt?.text, "I am reading the parser to find the guard");
+  assert.equal(formatLatestExcerpt(textExcerpt!), '"I am reading the parser to find the guard"');
+
+  const tool = snapshot("bob", "tool", {
+    text: "older text",
+    activeTool: { name: "read", summary: "src/parser.ts" },
+  });
+  assert.deepEqual(describeLatestExcerpt(tool), { kind: "tool", text: "> read src/parser.ts" });
+
+  const result = snapshot("bob", "tool_result", { lastTool: { name: "bash", ok: false, durationMs: 1200 } });
+  assert.deepEqual(describeLatestExcerpt(result), { kind: "tool", text: "· bash error" });
+
+  assert.deepEqual(describeLatestExcerpt(snapshot("bob", "compacting")), { kind: "phase", text: "compacting" });
+  assert.deepEqual(describeLatestExcerpt(snapshot("bob", "queued")), {
+    kind: "phase",
+    text: "waiting for the employee lock",
+  });
+  assert.deepEqual(describeLatestExcerpt(snapshot("bob", "starting")), { kind: "phase", text: "launching pi" });
+  // A settled target without text has nothing to add (the summary says it).
+  assert.equal(describeLatestExcerpt(snapshot("bob", "done")), undefined);
+});
+
+test("latest excerpts are single-line, sanitized and truncated to 60–100 chars", () => {
+  const long = "x".repeat(400);
+  const excerpt = describeLatestExcerpt(snapshot("bob", "assistant", { text: long }), 80);
+  assert.equal(Array.from(excerpt?.text ?? "").length, 80);
+  assert.equal(excerpt?.text.startsWith("…"), true, "the tail keeps the newest words");
+
+  // Only a short budget is handed out for the compact layout.
+  const short = describeLatestExcerpt(snapshot("bob", "assistant", { text: long }), 30);
+  assert.equal(Array.from(short?.text ?? "").length, 30);
+
+  const messy = snapshot("bob", "assistant", { text: "line\n\u001b[31mred\u0007 and token sk-abcdefghijklmno" });
+  const clean = describeLatestExcerpt(messy);
+  assert.equal(clean?.text.includes("\n"), false);
+  assert.equal(clean?.text.includes("\u001b"), false);
+  assert.equal(clean?.text.includes("abcdefghijklmno"), false);
+  assert.equal(clean?.text, "line red and token sk-***");
+
+  // bash never contributes a command line, only its name.
+  const bash = snapshot("bob", "tool", { activeTool: { name: "bash" } });
+  assert.deepEqual(describeLatestExcerpt(bash), { kind: "tool", text: "> bash" });
+});
+
+test("every layout shows context and a latest excerpt for each target", () => {
+  const busy = (name: string) =>
+    snapshot(name, "tool", {
+      text: "checking the parser guard",
+      activeTool: { name: "read", summary: "src/parser.ts", startedAt: CLOCK },
+      context: { tokens: 12_345, contextWindow: 200_000, percent: 6.17 },
+      steps: 4,
+      tools: 6,
+    });
+
+  // 1 target: context in the summary, complete text, no duplicated excerpt.
+  const one = formatProgressWidget([busy("bob")], { now: CLOCK });
+  assert.match(one[1] ?? "", /ctx 12\.3k\/200k 6\.2%/);
+  assert.equal(one.some((row) => row.startsWith("  latest:")), false);
+  assert.equal(one.at(-1), '  "checking the parser guard"');
+
+  // 2–3 targets: summary + tool + latest for each.
+  for (const count of [2, 3]) {
+    const lines = formatProgressWidget(Array.from({ length: count }, (_, index) => busy(`t${index}`)), {
+      now: CLOCK,
+    });
+    assert.ok(lines.length <= PROGRESS_WIDGET_MAX_LINES, lines.join("\n"));
+    const summaries = lines.filter((row) => row.includes(" · running · "));
+    const latest = lines.filter((row) => row.startsWith("  latest:"));
+    assert.equal(summaries.length, count);
+    assert.equal(latest.length, count, `one latest per target for ${count} targets`);
+    for (const row of summaries) assert.match(row, /ctx 12\.3k\/200k 6\.2%/);
+  }
+
+  // 4–5 targets: one compact row each, context + tool + latest all present.
+  for (const count of [4, 5]) {
+    const lines = formatProgressWidget(Array.from({ length: count }, (_, index) => busy(`t${index}`)), {
+      now: CLOCK,
+    });
+    assert.equal(lines.length, count + 1);
+    for (const row of lines.slice(1)) {
+      assert.match(row, /ctx 12\.3k\/200k 6\.2%/);
+      assert.match(row, /> read src\/parser\.ts \(00:00\)/);
+      assert.ok(Array.from(row).length <= PROGRESS_LINE_LIMIT, row);
+    }
+  }
+});
+
+test("a cramped compact row drops metrics but never context or the latest excerpt", () => {
+  const progress = snapshot("a-very-long-employee-name", "tool", {
+    text: "z".repeat(400),
+    activeTool: { name: "read", summary: "a/very/long/path/to/some-file.ts", startedAt: CLOCK },
+    context: { tokens: 123_456, contextWindow: 200_000, percent: 61.7 },
+    steps: 12,
+    tools: 34,
+    generation: 7,
+    idleMs: 0,
+  } as Partial<TargetProgress>);
+  const row = formatProgressWidget([progress, snapshot("b", "queued"), snapshot("c", "queued"), snapshot("d", "queued")], {
+    now: CLOCK + 20_000,
+  })[1] as string;
+
+  assert.ok(Array.from(row).length <= PROGRESS_LINE_LIMIT, row);
+  assert.match(row, /ctx 123k\/200k 62%/, row);
+  // The excerpt always survives with at least PROGRESS_LATEST_MIN characters.
+  const separator = row.lastIndexOf(" · ");
+  const excerptPart = row.slice(separator + 3);
+  assert.ok(Array.from(excerptPart).length >= PROGRESS_LATEST_MIN, row);
+  assert.match(excerptPart, /^> read /, row);
+  // A shorter target leaves room for the metrics; a cramped one drops the first.
+  const shortRow = formatProgressWidget(
+    [snapshot("bob", "assistant", { text: "short note", context: { tokens: 5000, contextWindow: 200_000 }, steps: 2 })],
+    { now: CLOCK },
+  );
+  assert.match(shortRow[1] ?? "", /ctx 5k\/200k 2\.5% · step 2 · tools 0/, shortRow.join("\n"));
+});
+
+test("the ticker keeps the last known context when the child stops reporting", () => {
+  const timers = fakeTimers();
+  const clock = manualClock();
+  const ui = recordingUi();
+  const registry = new DelegateProgressRegistry({
+    mode: "tui",
+    ui,
+    toolCallId: "call-ctx",
+    now: clock.now,
+    schedule: (run) => timers.schedule(run),
+    cancel: (handle) => timers.cancel(handle),
+  });
+  registry.begin(["bob"]);
+  assert.match(ui.widgets.at(-1)?.lines?.[1] ?? "", /ctx \?/);
+
+  registry.update(
+    snapshot("bob", "assistant", {
+      startedAt: clock.now(),
+      text: "reading",
+      context: { tokens: 12_345, contextWindow: 200_000, percent: 6.17 },
+    }),
+  );
+  const withContext = ui.widgets.at(-1)?.lines ?? [];
+  assert.match(withContext[1] ?? "", /ctx 12\.3k\/200k 6\.2%/);
+
+  // No further snapshot: the ticker repaints elapsed/latest but keeps the value.
+  clock.advance(3000);
+  timers.tick();
+  const later = ui.widgets.at(-1)?.lines ?? [];
+  assert.match(later[1] ?? "", /00:03 · ctx 12\.3k\/200k 6\.2%/);
+  registry.end();
+});
+
+test("context size is polled from the child while it runs and never leaks into the result", async () => {
+  const workspace = makeWorkspace("rteam-progress-context-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    const seen: TargetProgress[] = [];
+    const result = await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "inspect the parser", from: "human" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: {
+          FAKE_PI_PROGRESS: "stream",
+          FAKE_PI_PROGRESS_STEP: "20",
+          FAKE_PI_PROGRESS_TURNS: "2",
+          FAKE_PI_REPLY: "FINAL-TEXT",
+          // Successive get_session_stats calls report a growing context.
+          FAKE_PI_CONTEXT_TOKENS_STEPS: "1200,3400,5600",
+          FAKE_PI_CONTEXT_WINDOW: "200000",
+        },
+        timeoutMs: 60_000,
+        onProgress: (progress) => seen.push(progress),
+      },
+    );
+
+    const contexts = seen.map((entry) => entry.context).filter((entry) => entry !== undefined);
+    assert.ok(contexts.length > 0, "the poller reported at least one context snapshot");
+    const tokens = contexts.map((entry) => entry.tokens).filter((value): value is number => value !== undefined);
+    assert.ok(tokens.includes(1200), `tokens=${tokens.join(",")}`);
+    assert.ok(Math.max(...tokens) >= 3400, `tokens must grow during the run: ${tokens.join(",")}`);
+    // Intermediate snapshots may still carry the usage estimate of a turn that
+    // has just ended; pi's own poll upgrades it right after.
+    assert.equal(
+      contexts.some((context) => context.estimated === false),
+      true,
+      "pi's projection must win at least once",
+    );
+    for (const context of contexts) assert.equal(context.contextWindow, 200_000);
+    const final = seen.at(-1);
+    assert.equal(final?.context?.tokens, 5600);
+    assert.ok(Math.abs((final?.context?.percent ?? 0) - 2.8) < 0.001, String(final?.context?.percent));
+    assert.equal(final?.context?.estimated, false);
+
+    // The widget shows it, and the tool result contains none of it.
+    const widget = formatProgressWidget([final as TargetProgress], { now: (final?.endedAt ?? 0) + 1000 });
+    assert.match(widget[1] ?? "", /ctx 5\.6k\/200k 2\.8%/);
+    const payload = JSON.stringify(result);
+    for (const leaked of ["ctx ", "5.6k", "200000", "contextWindow", "contextUsage"]) {
+      assert.equal(payload.includes(leaked), false, `result must not contain progress detail: ${leaked}`);
+    }
+    assert.deepEqual(result.uiWarnings, []);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a plugin provider without a context window shows tokens only (no fabricated window)", async () => {
+  const workspace = makeWorkspace("rteam-progress-nowindow-");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    const seen: TargetProgress[] = [];
+    await delegateEmployee(
+      workspace.root,
+      "alice",
+      { task: "inspect the parser", from: "human" },
+      {
+        piCommand: [process.execPath, FAKE_PI],
+        env: {
+          FAKE_PI_PROGRESS: "text",
+          FAKE_PI_PROGRESS_STEP: "5",
+          FAKE_PI_REPLY: "DONE-TEXT",
+          FAKE_PI_CONTEXT_USAGE: "missing",
+          FAKE_PI_CONTEXT_WINDOW: "missing",
+        },
+        timeoutMs: 60_000,
+        onProgress: (progress) => seen.push(progress),
+      },
+    );
+    // No get_session_stats/get_state window: the reducer falls back to usage.
+    const final = seen.at(-1);
+    assert.deepEqual(final?.context, { tokens: 18, estimated: true });
+    const widget = formatProgressWidget([final as TargetProgress], { now: (final?.endedAt ?? 0) + 1000 });
+    assert.match(widget[1] ?? "", /ctx ~18 ·/);
+    assert.equal(widget[1]?.includes("/"), false, "no window, no slash, no made-up denominator");
+  } finally {
+    workspace.cleanup();
+  }
 });

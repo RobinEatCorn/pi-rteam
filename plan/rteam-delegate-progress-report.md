@@ -116,17 +116,17 @@ rteam tool execute(toolCallId, params, signal, onUpdate, ctx)
 
 ```bash
 npm run typecheck                # ✅ 无诊断
-npx tsx --test test/*.test.ts    # ✅ 299/299
+npx tsx --test test/*.test.ts    # ✅ 310/310
 npm run compile                  # ✅
 npm run check-dist               # ✅ dist/ matches a clean build of src/
 npm run acceptance               # ✅ PASS（连续 2 次全绿）
 ```
 
-测试数 **255 → 299（+44）**：
+测试数 **255 → 310（+55）**：
 
 | 文件 | 新增 |
 |---|---|
-| `test/delegate-progress.test.ts` | 33（reducer/helper 19 + registry 7 + reporter 1 + fake-pi 端到端 4 + ticker/布局 2）|
+| `test/delegate-progress.test.ts` | 44（reducer/helper 19 + registry 7 + reporter 1 + fake-pi 端到端 6 + ticker/布局 2 + context/latest 9）|
 | `test/agent-extension.test.ts` | +9（22 → 31）|
 | `test/rpc.test.ts` | +2（9 → 11）|
 
@@ -235,7 +235,7 @@ stdout: 0 行；extension_ui_request 0；setWidget 0
 
 ```bash
 npm run typecheck                # ✅ 无诊断
-npx tsx --test test/*.test.ts    # ✅ 299/299
+npx tsx --test test/*.test.ts    # ✅ 310/310
 npm run compile                  # ✅
 npm run check-dist               # ✅
 npm run acceptance               # ✅ PASS（292/292 + CLI smoke）
@@ -310,7 +310,7 @@ npm run acceptance               # ✅ PASS（292/292 + CLI smoke）
 
 ```bash
 npm run typecheck                # ✅
-npx tsx --test test/*.test.ts    # ✅ 299/299（连续 2 次全绿）
+npx tsx --test test/*.test.ts    # ✅ 310/310（连续 2 次全绿）
 npm run compile                  # ✅
 npm run check-dist               # ✅
 npm run acceptance               # ✅ PASS
@@ -350,3 +350,132 @@ rpc stdout 中 extension_ui_request 数量: 0
 | 1s ticker 推进 elapsed/tool/idle，清理 | `startTicker`/`scheduleNextTick`/`end` | fake clock + fake timers，终态停表 |
 | step/tools 定义与并行独立 | reducer 计数（assistant 消息 / `tool_execution_start`）| fake-pi `TURNS=2` → `step 2 · tools 2`；重复 target 两行独立 |
 | 仅 TUI 启用，RPC/json/print 零调用 | `allowed = mode === "tui" && setWidget` | 三模式零调用 + 真实 pi rpc 探针 0 `extension_ui_request` |
+
+---
+
+## 10. rev3：context 大小 + latest 短摘录（用户第二次反馈）
+
+用户反馈："只能看到做了多少工作，看不到在做什么工作"。rev3 为**每个 target** 增加
+上下文大小与最新内容短摘录，全部布局必显。**未 commit**。
+
+### 10.1 面板示例（实现后的实际输出）
+
+单 target：
+
+```text
+rteam delegate · 1 target · 00:02
+  bob · running · gen 1 · 00:02 · ctx 12.3k/200k 6.2% · step 7 · tools 7 · idle 00:02
+  > read src/parser.ts (00:02)
+  "I traced the failure to the re-entrancy guard in parseExpression(): after the operator loop resets this.pos, a nested group consumes the closing paren twice. I restored the position snapshot on failure, added a regression test, and the suite is green."
+```
+
+2–3 target（每 target 摘要 + 工具 + latest，工具即最新内容时合并为一行）：
+
+```text
+rteam delegate · 3 targets · 00:02
+  bob · running · gen 1 · 00:02 · ctx 12.3k/200k 6.2% · step 7 · tools 7 · idle 00:02
+  > read src/parser.ts (00:02)
+  latest: "… position snapshot on failure, added a regression test, and the suite is green."
+  carol · running · gen 1 · 00:00 · ctx 4.3k/200k 2.2% · step 2 · tools 2
+  latest: > edit src/tokenizer.ts (00:00)
+  dave · running · gen 1 · 00:00 · ctx ~900 · step 3 · tools 0
+  latest: "running the suite"
+```
+
+4–5 target（每 target 一行，ctx + 工具 + latest 必显）：
+
+```text
+rteam delegate · 5 targets · 00:02
+  bob   running · 00:02 · s7 t7 · ctx 12.3k/200k 6.2% · > read src/parser.ts (00:02)
+  carol running · 00:00 · s2 t2 · ctx 4.3k/200k 2.2% · > edit src/tokenizer.ts (00:00)
+  dave  running · 00:00 · s4 t7 · ctx 51.2k/200k 26% · > bash (00:00)
+  erin  running · 00:00 · s1 t0 · ctx ?/200k · "reading docs"
+  frank queued · 00:00 · ctx ? · waiting for the employee lock
+rteam: 5 delegates · 00:02 · bob running, carol running, dave running, +2 more
+```
+
+### 10.2 context 计算口径与来源
+
+| 顺序 | 来源 | 得到什么 | 标记 |
+|---|---|---|---|
+| 1 | child RPC `get_session_stats().contextUsage` | `tokens` / `contextWindow` / `percent`（pi 自己的投影，与 `rteam status` 同源）| `estimated: false` |
+| 2 | child RPC `get_state().model.contextWindow` | 仅窗口（插件 provider 无窗口时仍为空）| — |
+| 3 | 最新 assistant `message_end` 的 `usage` | `totalTokens`，否则 `input+output+cacheRead+cacheWrite`（pi `calculateContextTokens` 同公式）| `estimated: true` → UI 显示 `~` |
+
+- **安全性调查**：pi 1.7.0 `dist/modes/rpc/rpc-mode.js:315-341` 的 `prompt` 分支是
+  `void session.prompt(...)` 后立即 `return undefined`，命令循环继续读 stdin；
+  `dist/core/agent-session.js:3560` 的 `getSessionStats()` 是同步的
+  `sessionManager.getEntries()` 投影 + `getContextUsage()`（后者同样同步，无 await、
+  无 agent 锁、无模型调用）。**结论：运行中调用安全且廉价**，不需要第二个 pi 进程，
+  也不需要 tail session JSONL。
+- **刷新时机**：进程创建后立即一次（早显示窗口/百分比）、每个 `message_end`、
+  每个 `compaction_end`、以及 `runSupervisedPrompt` 返回后**再 await 一次**（保证终态
+  行显示 pi 的真实数字而不是当回合的估算）。轮询用 promise 链合并（coalesce），
+  运行中不会堆积。
+- **未知语义**：pi 在 compaction 后返回 `{tokens: null, percent: null}` → rteam 清空
+  tokens/percent 但保留窗口，显示 `ctx ?/200k`；generation 重启同样清 tokens。
+- **禁止项**：不伪造 128000、不借用其它模型的窗口、不从累计 `tokens.total` 推导百分比。
+- 格式化：`ctx 12.3k/200k 6.2%`（<10% 保留一位小数，≥10% 取整）、`ctx 12.3k`、
+  `ctx ?/200k`、`ctx ?`、`ctx ~900`。
+
+### 10.3 latest 摘录规则
+
+| 顺序 | 内容 | 形式 |
+|---|---|---|
+| 1 | 最新 assistant 文本（尾部，保留最新词）| `latest: "…text…"` |
+| 2 | 当前工具 / 最近工具结果 | `latest: > read src/parser.ts (00:42)`、`latest: · bash error` |
+| 3 | 阶段词 | `latest: compacting` / `waiting for the employee lock` / `launching pi` |
+
+- 默认 80 字符（`PROGRESS_LATEST_LIMIT`，允许 60–100），紧凑布局按剩余宽度分配，
+  下限 24 字符（`PROGRESS_LATEST_MIN`），**任何布局都不省略**。
+- 单 target 已显示完整文本，故不再重复 `latest:` 行。
+- 与工具行去重：detail 布局里若「最新内容就是工具」，工具行与 latest 合并为一行（带时长），
+  不重复渲染；有文本时工具行 + `latest: "文本"` 并存。
+- 净化沿用同一套：ANSI/C0 去除、单行化、best-effort 脱敏；`bash` 永不显示命令行，
+  `read`/`edit` 只显示路径末两段，工具结果正文/`stderr`/reasoning 永不出现。
+
+### 10.4 布局与预算
+
+| target 数 | 行结构 | 数组项 |
+|---|---|---|
+| 1 | 标题 + 摘要（含 ctx）+ 工具 + 完整文本 | ≤4 |
+| 2–3 | 每 target 摘要（含 ctx）+ 工具 + latest | ≤10（3 个正好 10）|
+| 4–5 | 每 target 一行（ctx + 工具/latest + 可选 metrics）| ≤6 |
+| >5 | 前 5 + `+N more` | ≤7 |
+
+裁剪顺序：`gen` → `s t` → `idle` → latest 宽度（≥24）→ **ctx/latest 永不删**。
+
+### 10.5 改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/progress.ts` | 新增 `ContextProgress`、`TargetProgress.context`、`setContext()`（合并/清空/派生百分比）、`message_end` usage 估算、`reset()` 清 tokens；新增 `formatTokens`/`formatPercent`/`describeContext`/`describeLatestExcerpt`/`formatLatestExcerpt`/`describeLatestLine`、`PROGRESS_LATEST_LIMIT`/`PROGRESS_LATEST_MIN`；`describeTargetSummary` 插入 ctx；重写 detail/compact 行构建（预算化，ctx+latest 必显）；reporter 暴露 `setContext` |
+| `src/runtime.ts` | `createContextRefresher()`：`request()`（合并、事件驱动）/`refresh()`（可 await，settle 前刷新）/`stop()`；`onEvent` 在 `message_end`/`compaction_end` 触发刷新；generation 重启与 `finally` 停止 |
+| `test/delegate-progress.test.ts` | 33 → 44 用例（context 格式化/合并/估算/无窗口/轮询/重启清空、latest 优先级/截断/净化/紧凑布局裁剪、每布局 ctx+latest 断言、ticker 保留 ctx）|
+| `test/agent-extension.test.ts` | TUI 用例带 context，断言 widget 显示 `ctx 12.3k/200k 6.2%` 而 result 不含 `ctx `/`12.3k`/`latest:` |
+| `test/fixtures/fake-pi.mjs` | `FAKE_PI_CONTEXT_TOKENS_STEPS`（逐次返回递增 tokens）；percent 统一两位小数，避免 1.7999… |
+| `README.md` | 1/3/5 target 示例、字段表（含 ctx 与 latest）、context 来源与 `~` 语义、布局预算 |
+| `docs/acceptance.md` | §16 矩阵新增 context/latest 相关 8 行；310/310；手工项 +3（13/14/15）；boundaries 增加“context 是快照/估算”“运行中轮询仅源码+fake 验证” |
+| `plan/rteam-delegate-progress.md` | 新增 §4.10（rev3 规格）|
+
+### 10.6 门禁
+
+```bash
+npm run typecheck                # ✅
+npx tsx --test test/*.test.ts    # ✅ 310/310
+npm run compile                  # ✅
+npm run check-dist               # ✅
+npm run acceptance               # ✅ PASS
+```
+
+### 10.7 未验证项 / 剩余风险
+
+1. **真实 pi 流式期间轮询**：只做了源码验证（prompt 不阻塞命令循环、`getSessionStats`
+   同步无锁）+ fake-pi 交错 e2e。尝试用本地 OpenAI 兼容 stub provider 做真实流式探针，
+   pi 1.7.0 直接 abort 了 stub 的 SSE，未拿到证据 → `docs/acceptance.md` 手工项 13 ⏳。
+2. **视觉**：真实 TUI 宽度/换行/10 项上限观感，1–15 项全部 ⏳（未启动裸 TUI）。
+3. **context 每回合才更新**：ticker 只刷新耗时/latest，不改变 tokens；长回合内数值不动
+   属预期（pi 的 usage 只在 message_end 产生）。
+4. **估算口径的偏差**：`~` 值缺少 pi 的 trailing-message 估算，通常比 pi 的略小；一旦
+   `get_session_stats` 成功即被替换。
+5. **紧凑布局的取舍**：4–5 target 时 `gen`/`s t`/`idle` 可能被裁掉（ctx/工具/latest 保留）。

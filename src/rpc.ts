@@ -445,8 +445,8 @@ export class RpcProcess {
     return promise;
   }
 
-  async getState(): Promise<RpcState> {
-    const data = await this.send({ type: "get_state" });
+  async getState(options: { timeoutMs?: number } = {}): Promise<RpcState> {
+    const data = await this.send({ type: "get_state" }, options);
     return responseData<RpcState>(data);
   }
 
@@ -456,8 +456,8 @@ export class RpcProcess {
     return data.messages;
   }
 
-  async getSessionStats(): Promise<RpcSessionStats> {
-    const data = await this.send({ type: "get_session_stats" });
+  async getSessionStats(options: { timeoutMs?: number } = {}): Promise<RpcSessionStats> {
+    const data = await this.send({ type: "get_session_stats" }, options);
     return responseData<RpcSessionStats>(data);
   }
 

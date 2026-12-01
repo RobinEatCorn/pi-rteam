@@ -296,6 +296,47 @@ rteam: 2 delegates · 02:14 · bob running, carol queued
 - `idle` = `now - updatedAt`，≥1s 且非 queued/starting/终态时显示。
 - 并行安全：reducer 每 target 一个实例，计数器无共享状态。
 
+### 4.10 rev3：每 target 的 context 大小与 latest 短摘录
+
+用户第二次反馈：rich progress "只能看到做了多少工作，看不到在做什么工作"。rev3 在
+§4.9 之上增加两项**每 target 必显**的信息。
+
+#### 4.10.1 context（被委派员工的上下文大小）
+
+| 项 | 口径 |
+|---|---|
+| 主来源 | child RPC `get_session_stats().contextUsage`（`tokens` / `contextWindow` / `percent`），即 pi 自己的投影，与 `rteam status` 的 `CONTEXT` 同源 |
+| 回退 1 | `get_state().model.contextWindow`（只取窗口；插件 provider 缺窗口时仍为空）|
+| 回退 2 | 最新 assistant `message_end` 的 usage：`totalTokens || input+output+cacheRead+cacheWrite`（与 pi `calculateContextTokens` 同公式），标记 `estimated: true`，UI 显示 `~` |
+| 禁止 | 伪造 128000 默认窗口、借用其他模型的窗口、从 `tokens.total`（累计用量）推导百分比 |
+| 刷新时机 | 运行开始时一次、每个 assistant 回合结束（`message_end`）、`compaction_end`、settle 之前一次；并发轮询合并（coalesce），不排队 |
+| 未知语义 | `tokens: null`（compaction 后 pi 的语义）= 未知 → 显示 `ctx ?/200k`，不显示旧值；generation 重启清 tokens、保留窗口 |
+| 安全性 | pi 1.7.0：RPC `prompt` 不阻塞命令循环（`void session.prompt(...); return undefined`），`getSessionStats()` 是同步投影（无 agent 锁、无模型调用）→ 运行中调用安全且廉价 |
+
+格式化：`ctx 12.3k/200k 6.2%` / `ctx 12.3k` / `ctx ?/200k` / `ctx ?` / `ctx ~900`。
+
+#### 4.10.2 latest 短摘录（每 target 必显）
+
+- 优先级：最新 assistant 文本（尾部，默认 80 字符，`…` 标记截断）→ 当前工具动作 /
+  最近工具结果（`> read src/parser.ts`、`· bash error`；永不显示命令行、args、stderr、
+  结果正文）→ 阶段词（`compacting`、`waiting for the employee lock`、`launching pi`）。
+- 长度：默认 `PROGRESS_LATEST_LIMIT = 80`，允许 60–100；紧凑布局按剩余宽度分配，
+  下限 `PROGRESS_LATEST_MIN = 24`，**永不省略**。
+- 显示：detail 布局单独一行 `latest: …`；紧凑布局内联在行尾。
+- 净化：与文本行同一套 ANSI/C0 去除、单行化、best-effort 脱敏。
+- 单 target：已显示**完整**文本，故不再重复一行 `latest:`。
+
+#### 4.10.3 布局预算（rev3）
+
+| target 数 | 行结构 | 数组项 |
+|---|---|---|
+| 1 | 标题 + 摘要（含 ctx）+ 工具 + 完整文本 | ≤4 |
+| 2–3 | 每 target：摘要（含 ctx）+ 工具（有则）+ `latest:`（工具即最新内容时与工具行合并）| ≤10（3 个 target 正好 10）|
+| 4–5 | 每 target 一行：`name phase [gen] elapsed [s t] [idle] · ctx · 工具或 latest` | ≤6 |
+| >5 | 前 5 + `+N more` | ≤7 |
+
+裁剪优先级：先丢 `gen`/`s t`/`idle`，再压缩 latest 宽度（≥24），**ctx 与 latest 不丢**。
+
 ---
 
 ## 5. 决策问题 Q1–Q6
