@@ -8,7 +8,10 @@ import {
   getEmployeeHistory,
   listEmployees,
   loadEmployee,
+  readEmployeePermissions,
 } from "../src/employee.js";
+import { writeFileAtomicSync } from "../src/fs-utils.js";
+import { checkProtectedWrite } from "../src/guard.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "../src/operations.js";
 import { computeToolAllowlist } from "../src/tools.js";
 import { makeWorkspace, readJson, recruitTestEmployee } from "./helpers.js";
@@ -255,6 +258,76 @@ test("show details expose the configured behavior", () => {
     const details = getEmployeeDetails(workspace.root, "alice");
     assert.equal(details.employee.settings.defaultThinkingLevel, "medium");
     assert.equal(details.employee.settings.defaultProvider, "p");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------- manage guard
+
+test("readEmployeePermissions reads only employee.json and fails closed", () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    const alice = readEmployeePermissions(workspace.root, "alice");
+    assert.equal(alice.manage, false, "manage is off by default");
+    assert.equal(alice.delegate, true);
+    assert.equal(alice.consult, true);
+
+    recruitTestEmployee(workspace, "carol", { permissions: { manage: true, delegate: false } });
+    const carol = readEmployeePermissions(workspace.root, "carol");
+    assert.equal(carol.manage, true);
+    assert.equal(carol.delegate, false);
+
+    // Unknown employee / broken file / invalid value -> defaults (manage off).
+    assert.equal(readEmployeePermissions(workspace.root, "nobody").manage, false);
+    const path = join(workspace.root, ".rteam", "employees", "alice", "employee.json");
+    const original = readFileSync(path, "utf8");
+    writeFileSync(path, "{ broken", "utf8");
+    assert.equal(readEmployeePermissions(workspace.root, "alice").manage, false, "invalid JSON");
+    writeFileSync(path, JSON.stringify({ permissions: { manage: "yes" } }), "utf8");
+    assert.equal(readEmployeePermissions(workspace.root, "alice").manage, false, "invalid value");
+    writeFileSync(path, JSON.stringify({ permissions: ["manage"] }), "utf8");
+    assert.equal(readEmployeePermissions(workspace.root, "alice").manage, false, "invalid shape");
+    writeFileSync(path, original, "utf8");
+    assert.equal(readEmployeePermissions(workspace.root, "alice").manage, false, "restored");
+
+    // The reader never repairs generations or validates settings, so a metadata
+    // file that would make loadEmployee throw is still readable here.
+    assert.equal(readEmployeePermissions(workspace.root, "../etc").manage, false, "invalid name");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a manage employee can create directories and rewrite company files with the atomic writer", () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "carol", { permissions: { manage: true } });
+    mkdirSync(join(workspace.root, "sub"), { recursive: true });
+    // Paths are authorised exactly like pi's write/edit tools authorise them.
+    const targets = [
+      ".rteam/company.json",
+      join(workspace.root, ".rteam", "employees", "carol", "new", "deeper", "notes.json"),
+      "sub/../.rteam/employees/carol/settings.json",
+    ];
+    for (const target of targets) {
+      assert.equal(
+        checkProtectedWrite("write", { path: target }, { workspaceRoot: workspace.root, allowCompanyWrite: true }),
+        undefined,
+        target,
+      );
+    }
+    // New directory + new file inside the company directory.
+    const created = join(workspace.root, ".rteam", "employees", "carol", "new", "deeper", "notes.json");
+    mkdirSync(join(workspace.root, ".rteam", "employees", "carol", "new", "deeper"), { recursive: true });
+    writeFileAtomicSync(created, '{"ok":true}\n', { overwrite: true });
+    assert.deepEqual(JSON.parse(readFileSync(created, "utf8")), { ok: true });
+
+    // Overwriting an existing company file keeps the atomic-write contract.
+    const settingsPath = join(workspace.root, ".rteam", "employees", "carol", "settings.json");
+    writeFileAtomicSync(settingsPath, '{"defaultTools":["read"]}\n', { overwrite: true });
+    assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), { defaultTools: ["read"] });
   } finally {
     workspace.cleanup();
   }

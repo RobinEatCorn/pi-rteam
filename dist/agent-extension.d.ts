@@ -1,4 +1,4 @@
-import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee } from "./employee.js";
+import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, readEmployeePermissions } from "./employee.js";
 import { consultMany, compactEmployee, delegateEmployee, delegateMany } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
@@ -16,6 +16,8 @@ export interface RteamAgentIdentity {
 }
 export interface RteamAgentOperations {
     loadEmployee: typeof loadEmployee;
+    /** Guard-only permission lookup (no generation recovery, fails closed). */
+    readEmployeePermissions: typeof readEmployeePermissions;
     listEmployees: typeof listEmployees;
     getEmployeeDetails: typeof getEmployeeDetails;
     getEmployeeHistory: typeof getEmployeeHistory;

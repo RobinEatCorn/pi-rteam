@@ -46,6 +46,12 @@ test("recruit creates a complete pi agentDir profile", () => {
     assert.equal(employee.metadata.permissions.manage, false);
     assert.deepEqual(employee.metadata.tools, { allow: [], deny: [], extensions: ["rteam"] });
     assert.ok(readText(join(dir, "AGENTS.md")).includes("alice"));
+    // The generated profile explains the default prohibition and the manage
+    // exception without promising anything (the permission lives in employee.json).
+    const agents = readText(join(dir, "AGENTS.md"));
+    assert.match(agents, /Do not modify `\.rteam\/` directly unless your `manage` permission allows it/);
+    assert.match(agents, /rteam update --permission manage=true/);
+    assert.match(agents, /this file grants\s+nothing/);
     const extension = readText(join(dir, "extensions", "rteam-agent.ts"));
     assert.match(extension, /@rteam-generated/);
     assert.match(extension, /createRteamAgentExtension/);

@@ -14,6 +14,7 @@ import {
   getEmployeeHistory,
   listEmployees,
   loadEmployee,
+  readEmployeePermissions,
 } from "./employee.js";
 import {
   consultMany,
@@ -67,6 +68,8 @@ export interface RteamAgentIdentity {
 
 export interface RteamAgentOperations {
   loadEmployee: typeof loadEmployee;
+  /** Guard-only permission lookup (no generation recovery, fails closed). */
+  readEmployeePermissions: typeof readEmployeePermissions;
   listEmployees: typeof listEmployees;
   getEmployeeDetails: typeof getEmployeeDetails;
   getEmployeeHistory: typeof getEmployeeHistory;
@@ -88,6 +91,7 @@ const AUTO_CONTINUE_PROMPT =
 
 const DEFAULT_OPERATIONS: RteamAgentOperations = {
   loadEmployee,
+  readEmployeePermissions,
   listEmployees,
   getEmployeeDetails,
   getEmployeeHistory,
@@ -1103,6 +1107,21 @@ export function createRteamAgentExtension(
     };
   }
 
+  /**
+   * `manage` permission of *this* employee, read from `employee.json` on every
+   * tool call.
+   *
+   * The identity is baked into the generated wrapper (the model cannot choose
+   * it), and the permission is deliberately read from disk instead of being
+   * baked in as well: `rteam update --permission manage=false` must take effect
+   * immediately, and any read/parse problem falls back to "no manage" so the
+   * guard fails closed.
+   */
+  const callerMayManageCompany = (): boolean => {
+    const permissions = operations.readEmployeePermissions(identity.workspaceRoot, identity.employee);
+    return permissions.manage === true;
+  };
+
   return (pi: RteamPiApi): void => {
     api = pi;
 
@@ -1127,6 +1146,7 @@ export function createRteamAgentExtension(
         workspaceRoot: identity.workspaceRoot,
         companyDir: identity.companyDir,
         cwd: typeof ctx.cwd === "string" ? ctx.cwd : identity.workspaceRoot,
+        allowCompanyWrite: callerMayManageCompany(),
       });
     });
 

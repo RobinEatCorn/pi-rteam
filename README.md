@@ -551,7 +551,7 @@ of any role name.
 | `consult` | on | Ask a snapshot consultation |
 | `compactSelf` | on | Request compaction of the caller |
 | `compactOthers` | off | Compact another employee |
-| `manage` | off | `recruit` / `update` / `fire` through the employee tool |
+| `manage` | off | `recruit` / `update` / `fire` through the employee tool, and direct `write`/`edit` access inside `.rteam/` |
 
 The human CLI has full administrative authority. Dangerous CLI operations such as
 `fire --purge` require explicit confirmation flags.
@@ -565,6 +565,50 @@ rteam update alice --permission manage=false
 The employee-side `compact` action always resolves `target: "self"` through
 `compactSelf`; setting `compactOthers=true` cannot bypass the self permission.
 Delegating to oneself is rejected to avoid re-entering the same employee lock.
+
+### Writing inside the company directory requires `manage`
+
+Every employee session runs with a tool-call guard that protects the rteam
+company directory (`.rteam/`):
+
+| Tool | Without `manage` | With `manage` |
+|---|---|---|
+| `write`, `edit` | blocked anywhere inside the company directory, including new files and new directories | allowed anywhere inside the company directory |
+| `bash` | best-effort heuristic: obvious writes that mention the company directory are blocked | heuristic skipped |
+| `read`, `grep`, `find`, `ls`, and anything outside the company directory | unaffected | unaffected |
+
+The block message is unchanged from earlier releases:
+`BLOCKED: <tool> may not write inside .rteam (<path>)`. Nested codemode tool calls
+run through the same pi tool pipeline, so the guard applies there too.
+
+The permission is read from `employee.json` of the calling employee on **every**
+tool call, so it can be changed without restarting a session:
+
+```bash
+rteam update alice --permission manage=true    # alice may repair company files
+rteam update alice --permission manage=false   # back to the default
+```
+
+What the guard is and is not:
+
+- It is a **cooperative guard, not a sandbox.** The employee process runs as your
+  user, so `bash` can still reach the company directory through a script, base64,
+  `python -c`, a symlink or a child process. The heuristic only catches obvious
+  direct writes and deliberately under-blocks rather than misfire on reads.
+- Identity is never taken from the environment or from tool arguments: the
+  employee name and workspace root are baked into the generated
+  `extensions/rteam-agent.ts` wrapper, and the permission is looked up from that
+  employee's own `employee.json`.
+- A path is classified by its **real** target: `..` back out of the company
+  directory and a symlink pointing outside it are outside (the guard never
+  restricted those paths for anyone), while a symlink pointing *into* it is still
+  protected for employees without `manage`.
+- If `employee.json` is missing, unreadable or has an invalid `permissions`
+  block, the guard falls back to the defaults, where `manage` is **off** - it
+  fails closed.
+- `manage` also covers the company directory only. Writing elsewhere in the
+  workspace was never restricted by this guard.
+
 
 ---
 

@@ -7,6 +7,18 @@ export interface PathGuardOptions {
   workspaceRoot?: string;
   companyDir?: string;
   cwd?: string;
+  /**
+   * True when the calling employee has the `manage` permission.
+   *
+   * `.rteam/` then behaves like any other directory for `write`/`edit` (the
+   * caller is allowed to administer the company), and the best-effort bash
+   * heuristic is skipped as well — it only exists to protect `.rteam/` from
+   * employees that may not change it. Nothing outside `.rteam/` changes: the
+   * guard never restricted those paths, and the manage allowance is not a
+   * sandbox escape hatch (paths are still resolved through `realResolve`, so a
+   * symlink or `..` is classified by its real target).
+   */
+  allowCompanyWrite?: boolean;
 }
 
 export interface ToolCallBlock {
@@ -68,6 +80,9 @@ export function isProtectedCompanyPath(targetPath: string, options: PathGuardOpt
 }
 
 export function protectedPathReason(toolName: string, targetPath: string): string {
+  // The message stays byte-identical to earlier releases: scripts and tests match
+  // it, and the permission requirement is explained in the employee's AGENTS.md
+  // and in the README instead of being appended here.
   return `BLOCKED: ${toolName} may not write inside ${COMPANY_DIR_NAME} (${targetPath})`;
 }
 
@@ -81,6 +96,8 @@ export function checkProtectedWrite(
   options: PathGuardOptions = {},
 ): ToolCallBlock | undefined {
   if (!PROTECTED_TOOL_NAMES.has(toolName)) return undefined;
+  // A `manage` employee administers `.rteam/`, so the write is allowed.
+  if (options.allowCompanyWrite === true) return undefined;
   if (typeof input !== "object" || input === null) return undefined;
   const target = (input as { path?: unknown }).path;
   const rawPath = target ?? (input as { file_path?: unknown }).file_path;
@@ -96,7 +113,13 @@ export function checkProtectedWrite(
  * look like a direct write/mutation. This is intentionally conservative about
  * false positives, not a security boundary.
  */
-export function checkProtectedBash(input: unknown): ToolCallBlock | undefined {
+export function checkProtectedBash(
+  input: unknown,
+  options: PathGuardOptions = {},
+): ToolCallBlock | undefined {
+  // A `manage` employee may change `.rteam/`, so the heuristic has nothing to
+  // protect here. It is only ever applied to callers that may not write.
+  if (options.allowCompanyWrite === true) return undefined;
   if (typeof input !== "object" || input === null) return undefined;
   const command = (input as { command?: unknown }).command;
   if (typeof command !== "string" || !command.includes(".rteam")) return undefined;
@@ -118,7 +141,7 @@ export function checkProtectedToolCall(
   input: unknown,
   options: PathGuardOptions = {},
 ): ToolCallBlock | undefined {
-  if (toolName === "bash") return checkProtectedBash(input);
+  if (toolName === "bash") return checkProtectedBash(input, options);
   return checkProtectedWrite(toolName, input, options);
 }
 

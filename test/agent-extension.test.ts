@@ -313,6 +313,90 @@ test("rteam tool lists employees and blocks protected write/edit/bash calls", as
   }
 });
 
+test("only a manage employee may change the company directory through tools", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    recruitTestEmployee(workspace, "carol", { permissions: { manage: true } });
+
+    const call = (harness: ReturnType<typeof makeHarness>, toolName: string, input: unknown) =>
+      fire(harness, "tool_call", { toolName, input }, makeContext("rpc", workspace.root).context);
+
+    // Non-manage employees keep the original guard behaviour: write/edit inside
+    // the company directory are blocked, and reading it from bash is fine.
+    for (const name of ["alice", "bob"]) {
+      const harness = makeHarness(workspace.root, name);
+      for (const [toolName, input] of [
+        ["write", { path: ".rteam/company.json" }],
+        ["edit", { file_path: ".rteam/employees/bob/employee.json" }],
+        ["write", { path: ".rteam/employees/bob/new-dir/new-file.json" }],
+      ] as const) {
+        const result = (await call(harness, toolName, input)) as { block?: boolean } | undefined;
+        assert.equal(result?.block, true, `${name} ${toolName}`);
+      }
+      assert.equal(await call(harness, "bash", { command: "cat .rteam/company.json" }), undefined, `${name} bash read`);
+      assert.equal(await call(harness, "write", { path: "src/app.ts" }), undefined, `${name} outside`);
+    }
+
+    // The manage employee is never blocked, for any of the company paths…
+    const manager = makeHarness(workspace.root, "carol");
+    for (const [toolName, input] of [
+      ["write", { path: ".rteam/company.json" }],
+      ["edit", { file_path: ".rteam/employees/bob/employee.json" }],
+      ["write", { path: ".rteam/employees/bob/settings.json" }],
+      ["write", { path: ".rteam/employees/bob/brand-new/sub/dir/file.json" }],
+      ["write", { path: join(workspace.root, ".rteam", "locks", ".company") }],
+    ] as const) {
+      assert.equal(await call(manager, toolName, input), undefined, `${toolName} ${JSON.stringify(input)}`);
+    }
+    // …including the bash heuristic, which only exists to protect the directory
+    // from employees that may not write there.
+    assert.equal(
+      await call(manager, "bash", { command: "rm -rf .rteam/employees/bob/sessions/tmp" }),
+      undefined,
+    );
+    // Paths outside the company directory are unaffected for everyone.
+    for (const name of ["alice", "carol"]) {
+      assert.equal(await call(makeHarness(workspace.root, name), "write", { path: "src/app.ts" }), undefined);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("the manage permission is re-read on every tool call and fails closed", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "carol", { permissions: { manage: true } });
+    const harness = makeHarness(workspace.root, "carol");
+    const fake = makeContext("rpc", workspace.root);
+    const attempt = () =>
+      fire(harness, "tool_call", { toolName: "write", input: { path: ".rteam/company.json" } }, fake.context);
+
+    assert.equal(await attempt(), undefined, "manage is on");
+
+    // Revoking the permission takes effect immediately (no restart, no cache).
+    const metadataPath = join(workspace.root, ".rteam", "employees", "carol", "employee.json");
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as { permissions: Record<string, boolean> };
+    metadata.permissions.manage = false;
+    writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+    assert.equal(((await attempt()) as { block?: boolean } | undefined)?.block, true, "manage is off");
+
+    // A broken profile also denies (fail closed) instead of throwing.
+    writeFileSync(metadataPath, "{ not json", "utf8");
+    assert.equal(((await attempt()) as { block?: boolean } | undefined)?.block, true, "unreadable profile");
+
+    // Restoring the permission works again without a restart.
+    writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+    metadata.permissions.manage = true;
+    writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+    assert.equal(await attempt(), undefined, "manage is back");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
 test("permissions gate delegate, consult, compact_other, and manage actions", async () => {
   const workspace = makeWorkspace();
   try {

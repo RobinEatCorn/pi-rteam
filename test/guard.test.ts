@@ -124,3 +124,91 @@ test("realResolve resolves the nearest existing ancestor for non-existent target
     workspace.cleanup();
   }
 });
+
+// ---------------------------------------------------------------- manage access
+
+test("a manage employee may write and edit anywhere inside .rteam", () => {
+  const workspace = makeWorkspace();
+  try {
+    const allow = { workspaceRoot: workspace.root, allowCompanyWrite: true };
+    for (const target of [
+      ".rteam/company.json",
+      ".rteam/employees/alice/employee.json",
+      ".rteam/employees/alice/settings.json",
+      ".rteam/locks/.company",
+      join(workspace.root, ".rteam", "brand-new-dir", "nested", "file.json"),
+      "@.rteam/employees/bob/AGENTS.md",
+      "sub/../.rteam/company.json",
+    ]) {
+      assert.equal(checkProtectedWrite("write", { path: target }, allow), undefined, target);
+      assert.equal(checkProtectedWrite("edit", { file_path: target }, allow), undefined, target);
+      assert.equal(checkProtectedToolCall("write", { path: target }, allow), undefined, target);
+      assert.equal(checkProtectedToolCall("edit", { path: target }, allow), undefined, target);
+    }
+    // The same paths are still blocked without the permission, and the reason
+    // names the permission so an agent knows what to ask an operator for.
+    for (const target of [".rteam/company.json", ".rteam/new-dir/new-file.txt"]) {
+      const blocked = checkProtectedWrite("write", { path: target }, { workspaceRoot: workspace.root });
+      assert.equal(blocked?.block, true, target);
+      // The message is unchanged from before the manage exception existed.
+      assert.equal(blocked?.reason, `BLOCKED: write may not write inside .rteam (${target})`, target);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("a manage employee is not stopped by the bash heuristic, others still are", () => {
+  const workspace = makeWorkspace();
+  try {
+    const allow = { workspaceRoot: workspace.root, allowCompanyWrite: true };
+    for (const command of [
+      "rm -rf .rteam/employees/alice",
+      "echo x \u003e .rteam/company.json",
+      "ln -s a .rteam/b",
+    ]) {
+      assert.equal(checkProtectedBash({ command }, allow), undefined, command);
+      assert.equal(checkProtectedToolCall("bash", { command }, allow), undefined, command);
+      // Non-manage callers keep the original behaviour.
+      assert.equal(checkProtectedBash({ command })?.block, true, command);
+      assert.equal(checkProtectedToolCall("bash", { command }, { workspaceRoot: workspace.root })?.block, true);
+    }
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("the manage allowance does not change how paths outside .rteam are classified", () => {
+  const workspace = makeWorkspace();
+  try {
+    const allow = { workspaceRoot: workspace.root, allowCompanyWrite: true };
+    // `..` out of the company directory lands outside it, so no caller is blocked
+    // there - and the manage flag cannot re-classify that path either way.
+    assert.equal(isProtectedCompanyPath(".rteam/../src/app.ts", { workspaceRoot: workspace.root }), false);
+    assert.equal(checkProtectedWrite("write", { path: ".rteam/../src/app.ts" }, allow), undefined);
+    assert.equal(
+      checkProtectedWrite("write", { path: ".rteam/../src/app.ts" }, { workspaceRoot: workspace.root }),
+      undefined,
+    );
+
+    const outside = join(workspace.root, "outside");
+    mkdirSync(outside, { recursive: true });
+    symlinkSync(outside, join(workspace.root, ".rteam", "out-link"), "dir");
+    assert.equal(isProtectedCompanyPath(".rteam/out-link/file.txt", { workspaceRoot: workspace.root }), false);
+    assert.equal(checkProtectedWrite("write", { path: ".rteam/out-link/file.txt" }, allow), undefined);
+
+    // A symlink that points *into* the company directory is still recognised as
+    // protected, so a non-manage employee cannot use it to reach the company data.
+    symlinkSync(join(workspace.root, ".rteam"), join(workspace.root, "company-link"), "dir");
+    assert.equal(isProtectedCompanyPath("company-link/company.json", { workspaceRoot: workspace.root }), true);
+    assert.equal(
+      checkProtectedWrite("write", { path: "company-link/company.json" }, { workspaceRoot: workspace.root })?.block,
+      true,
+    );
+    assert.equal(checkProtectedWrite("write", { path: "company-link/company.json" }, allow), undefined);
+    // `assertNotProtectedPath` (used by rteam's own writers) is unchanged.
+    assert.throws(() => assertNotProtectedPath("write", ".rteam/company.json", allow));
+  } finally {
+    workspace.cleanup();
+  }
+});

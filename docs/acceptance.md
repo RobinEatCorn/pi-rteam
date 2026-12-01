@@ -131,8 +131,8 @@ The generated employee directory can be passed directly to
 | employee tool identity cannot be spoofed by arguments | ✅ | wrapper identity tests; agent-extension tests |
 | strict `--tools` computed and `rteam` forced | ✅ | tools tests; automated show; real pi |
 | extension tools must be declared | ✅ | tools tests; real wrapper/extension |
-| write/edit guard blocks `.rteam` | ✅ | guard/agent-extension tests; real UI probe setup |
-| bash guard is only heuristic | documented | guard tests and known limitations |
+| write/edit guard blocks the company directory unless the caller has `manage` | ✅ | `test/guard.test.ts`, `test/agent-extension.test.ts`, `test/operations.test.ts` |
+| bash guard is only heuristic (and skipped for `manage` callers) | documented | `test/guard.test.ts`; known limitations below |
 | `compact_self` RPC request is consumed at task boundary | ✅ | automated smoke; real gen1→2 |
 | JSON/print `compact_self` is explicitly rejected | ✅ | agent-extension tests |
 | model and tool update does not rewrite `employee.json` generation | ✅ | operations tests |
@@ -1308,3 +1308,107 @@ The fake child's `bash` args (`echo TOPSECRET-COMMAND`) and result
   `RpcProcess.promptAndSettle` abort is clean, and no warning is emitted outside
   the test runner). It predates this change, does not involve the progress code,
   and is recorded here rather than fixed in this task.
+
+---
+
+## 17. `manage` employees may write inside the company directory
+
+> Date: 2026-12-01.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Report: `plan/rteam-manage-rteam-access-report.md`.
+
+Scope: an employee whose `employee.json` has `permissions.manage: true` may use
+`write`/`edit` on any path inside the company directory (`.rteam/`),
+including new files and new directories. Every other employee keeps the previous
+behaviour, with the previous message.
+
+### 17.1 What the guard actually covers
+
+| Layer | Detail |
+|---|---|
+| Hook | the generated employee extension's `tool_call` handler (`src/agent-extension.ts`) |
+| Tools blocked for non-`manage` | `write`, `edit` (path from `path` / `file_path`, leading `@` stripped) |
+| Tools blocked best-effort | `bash`, only when the command mentions the company directory **and** looks like a direct write (`rm`/`mv`/`cp`/`tee`/`sed -i`/redirects/…) |
+| Not blocked | `read`, `grep`, `find`, `ls`, `codemode` itself (its nested calls go through the same tool pipeline, so they are checked), anything outside the company directory |
+| Identity | baked into the generated `extensions/rteam-agent.ts` at recruit/rename time — never from tool arguments or the environment |
+| Permission | `employee.json.permissions.manage`, re-read on **every** tool call through `readEmployeePermissions()` (no generation recovery, no caching, fails closed on any error) |
+| Path classification | `realResolve()` through the nearest existing ancestor, so symlinks and `..` are judged by their real target |
+
+### 17.2 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 317/317 | +7 over the 310 baseline |
+| `npm run compile` | ✅ | `dist/` rebuilt from `src/` |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build |
+| `npm run acceptance` | ✅ | typecheck + tests + compile + CLI smoke |
+
+| Area | Assertion |
+|---|---|
+| manage write/edit | `company.json`, `employees/<name>/employee.json`, `settings.json`, `locks/.company`, a brand-new nested directory and an `@`-prefixed path are all allowed for a `manage` caller |
+| manage bash | the best-effort heuristic is skipped for `manage` callers (`rm -rf`, redirects, `ln -s`), and still fires for everyone else |
+| non-manage unchanged | the same paths return `{ block: true }` with the byte-identical message `BLOCKED: write may not write inside .rteam (<path>)` |
+| permission is live | flipping `manage` in `employee.json` between two tool calls changes the result immediately, with no restart |
+| fail closed | broken JSON, an invalid permission value, an invalid array shape or an unknown/invalid employee name all fall back to `manage: false` (the guard never throws) |
+| outside the company dir | `src/app.ts`, `..` back out of the directory and a symlink pointing outside stay unaffected for every employee |
+| symlink into the directory | `company-link/company.json` (symlink → company dir) is still blocked for non-`manage` callers and allowed for `manage` callers |
+| real writes | the atomic writer creates a new nested company file and rewrites `settings.json` after the guard authorises the path |
+| generated profile | `AGENTS.md` states the default prohibition, the `manage` exception, `rteam update --permission manage=true`, and that the file itself grants nothing |
+
+### 17.2b Real-artifact evidence (no model call)
+
+A throwaway workspace was created with the compiled CLI (`rteam init` + `recruit`),
+then each employee's **generated** `extensions/rteam-agent.ts` was imported the way
+pi imports it and its `tool_call` handler was fired directly:
+
+| Caller | `write company.json` | `edit bob/employee.json` | `write new nested dir` | `bash rm -rf sessions` | `bash cat company.json` | `write src/app.ts` |
+|---|---|---|---|---|---|---|
+| `bob` (default) | BLOCKED (original message) | BLOCKED | BLOCKED | BLOCKED (heuristic) | allowed | allowed |
+| `alice` (`manage`) | allowed | allowed | allowed | allowed | allowed | allowed |
+
+Live revocation through the same handler instance: `manage=true` → allowed,
+`manage=false` → BLOCKED (no reload), `employee.json` broken → BLOCKED,
+`manage=true` again → allowed. The generated `AGENTS.md` contains the `manage`
+clause.
+
+---
+
+### 17.3 Manual acceptance matrix (⏳ pending)
+
+| # | Scenario | Status | Expected observation |
+|---|---|---|---|
+| 1 | `manage` employee repairs `company.json` in a real TUI | ⏳ pending | `write` succeeds, no guard block, file content changed |
+| 2 | non-`manage` employee tries the same | ⏳ pending | tool result contains `BLOCKED: write may not write inside .rteam (…)` |
+| 3 | revoke `manage` mid-session | ⏳ pending | the next `write` is blocked without restarting the session |
+| 4 | real `bash` write by a non-`manage` employee through a script | ⏳ pending | write succeeds (documented gap, not a security boundary) |
+
+### 17.4 Boundaries and known gaps
+
+- **The guard is cooperative, not a sandbox.** The employee process runs as the
+  operator's user, so `bash` can always reach the company directory through a
+  script, `python -c`, base64, a child process or a symlink. Only obvious direct
+  writes are caught, which is deliberate: the heuristic must not block reads.
+  This gap is unchanged by this feature and applies to every non-`manage`
+  employee.
+- **The heuristic has false positives.** While writing this section, a shell
+  command that merely *documented* a path like `<name>` was blocked by the
+  company-redirect pattern (`.rteam…<name>` looks like a redirect to the
+  heuristic). A `manage` employee is not affected; a non-`manage` one must
+  rephrase or ask an operator.
+- **`manage` is not a workspace sandbox.** It only removes the company-directory
+  block. Writing elsewhere was never restricted, and granting `manage` does not
+  widen access to anything outside the company directory.
+- **The block message is unchanged**, so tooling that matches
+  `BLOCKED: <tool> may not write inside .rteam (` still works.
+- **A broken `employee.json` denies `manage`.** The guard fails closed, so a
+  `manage` employee cannot use its own broken profile to authorise itself; an
+  operator (`rteam update`) must repair it.

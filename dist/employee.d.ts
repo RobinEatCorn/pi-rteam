@@ -13,6 +13,17 @@ export interface EmployeePaths {
 }
 export declare function employeePaths(workspaceRoot: string, name: string): EmployeePaths;
 export declare function validateEmployeeMetadata(value: unknown, expectedName?: string): EmployeeMetadata;
+/**
+ * Read only the permission block of an employee's `employee.json`.
+ *
+ * This is what the tool-call guard uses, so it deliberately avoids
+ * `loadEmployee`: that path validates settings and generations and can even
+ * repair a broken profile, and a tool call must never trigger writes or throw
+ * while it is being authorized. Any problem (missing file, invalid JSON, bad
+ * permission value, invalid name) falls back to `DEFAULT_PERMISSIONS`, where
+ * `manage` is off — the guard fails closed.
+ */
+export declare function readEmployeePermissions(workspaceRoot: string, name: string): EmployeePermissions;
 export declare function readEmployeeMetadata(employeeDir: string, expectedName?: string): EmployeeMetadata;
 export declare function loadEmployee(workspaceRoot: string, name: string): LoadedEmployee;
 export declare function listEmployeeNames(workspaceRoot: string): string[];

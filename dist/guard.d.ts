@@ -2,6 +2,18 @@ export interface PathGuardOptions {
     workspaceRoot?: string;
     companyDir?: string;
     cwd?: string;
+    /**
+     * True when the calling employee has the `manage` permission.
+     *
+     * `.rteam/` then behaves like any other directory for `write`/`edit` (the
+     * caller is allowed to administer the company), and the best-effort bash
+     * heuristic is skipped as well — it only exists to protect `.rteam/` from
+     * employees that may not change it. Nothing outside `.rteam/` changes: the
+     * guard never restricted those paths, and the manage allowance is not a
+     * sandbox escape hatch (paths are still resolved through `realResolve`, so a
+     * symlink or `..` is classified by its real target).
+     */
+    allowCompanyWrite?: boolean;
 }
 export interface ToolCallBlock {
     block: true;
@@ -25,7 +37,7 @@ export declare function checkProtectedWrite(toolName: string, input: unknown, op
  * look like a direct write/mutation. This is intentionally conservative about
  * false positives, not a security boundary.
  */
-export declare function checkProtectedBash(input: unknown): ToolCallBlock | undefined;
+export declare function checkProtectedBash(input: unknown, options?: PathGuardOptions): ToolCallBlock | undefined;
 /** Path guard entry point used by the rteam-agent extension. */
 export declare function checkProtectedToolCall(toolName: string, input: unknown, options?: PathGuardOptions): ToolCallBlock | undefined;
 export declare function assertNotProtectedPath(toolName: string, targetPath: string, options?: PathGuardOptions): void;

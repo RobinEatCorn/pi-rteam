@@ -2,7 +2,7 @@ import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { join } from "node:path";
 import { isPlainObject, readJsonIfExists } from "./fs-utils.js";
 import { hasPermission } from "./permissions.js";
-import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, } from "./employee.js";
+import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, readEmployeePermissions, } from "./employee.js";
 import { consultMany, compactEmployee, delegateEmployee, delegateMany, } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
@@ -17,6 +17,7 @@ import { RTEAM_TOOL_NAME } from "./tools.js";
 const AUTO_CONTINUE_PROMPT = "Your rteam session was compacted at a safe point and moved to a new generation. Continue the current task from where it left off. Do not repeat work that is already complete.";
 const DEFAULT_OPERATIONS = {
     loadEmployee,
+    readEmployeePermissions,
     listEmployees,
     getEmployeeDetails,
     getEmployeeHistory,
@@ -846,6 +847,20 @@ export function createRteamAgentExtension(identity, options = {}) {
             details: { action, ok: true, caller: identity.employee, target, result },
         };
     }
+    /**
+     * `manage` permission of *this* employee, read from `employee.json` on every
+     * tool call.
+     *
+     * The identity is baked into the generated wrapper (the model cannot choose
+     * it), and the permission is deliberately read from disk instead of being
+     * baked in as well: `rteam update --permission manage=false` must take effect
+     * immediately, and any read/parse problem falls back to "no manage" so the
+     * guard fails closed.
+     */
+    const callerMayManageCompany = () => {
+        const permissions = operations.readEmployeePermissions(identity.workspaceRoot, identity.employee);
+        return permissions.manage === true;
+    };
     return (pi) => {
         api = pi;
         // Phase 4: the employee's configured model/thinking is authoritative. This is
@@ -870,6 +885,7 @@ export function createRteamAgentExtension(identity, options = {}) {
                 workspaceRoot: identity.workspaceRoot,
                 companyDir: identity.companyDir,
                 cwd: typeof ctx.cwd === "string" ? ctx.cwd : identity.workspaceRoot,
+                allowCompanyWrite: callerMayManageCompany(),
             });
         });
         pi.on("turn_end", async (_event, ctx) => {

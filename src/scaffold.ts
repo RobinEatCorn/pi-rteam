@@ -149,7 +149,11 @@ organizational role.
 ## Working agreements
 
 - Work in the workspace and leave the repository in a clear state.
-- Do not modify \`.rteam/\` directly; the rteam write/edit guard protects it.
+- Do not modify \`.rteam/\` directly unless your \`manage\` permission allows it.
+  The rteam guard blocks \`write\`/\`edit\` (and obvious \`bash\` writes) inside
+  \`.rteam/\` for every employee whose \`manage\` permission is off; only
+  \`rteam update --permission manage=true\` grants it, and this file grants
+  nothing. If a write is blocked, ask an operator instead of working around it.
 - Use the \`rteam\` tool for collaboration when your permissions allow it.
 - Report what you changed, what you verified, and any unresolved risk.
 `;

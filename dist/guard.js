@@ -52,6 +52,9 @@ export function isProtectedCompanyPath(targetPath, options = {}) {
     return isInsidePath(realCompany, realTarget);
 }
 export function protectedPathReason(toolName, targetPath) {
+    // The message stays byte-identical to earlier releases: scripts and tests match
+    // it, and the permission requirement is explained in the employee's AGENTS.md
+    // and in the README instead of being appended here.
     return `BLOCKED: ${toolName} may not write inside ${COMPANY_DIR_NAME} (${targetPath})`;
 }
 /**
@@ -60,6 +63,9 @@ export function protectedPathReason(toolName, targetPath) {
  */
 export function checkProtectedWrite(toolName, input, options = {}) {
     if (!PROTECTED_TOOL_NAMES.has(toolName))
+        return undefined;
+    // A `manage` employee administers `.rteam/`, so the write is allowed.
+    if (options.allowCompanyWrite === true)
         return undefined;
     if (typeof input !== "object" || input === null)
         return undefined;
@@ -78,7 +84,11 @@ export function checkProtectedWrite(toolName, input, options = {}) {
  * look like a direct write/mutation. This is intentionally conservative about
  * false positives, not a security boundary.
  */
-export function checkProtectedBash(input) {
+export function checkProtectedBash(input, options = {}) {
+    // A `manage` employee may change `.rteam/`, so the heuristic has nothing to
+    // protect here. It is only ever applied to callers that may not write.
+    if (options.allowCompanyWrite === true)
+        return undefined;
     if (typeof input !== "object" || input === null)
         return undefined;
     const command = input.command;
@@ -97,7 +107,7 @@ export function checkProtectedBash(input) {
 /** Path guard entry point used by the rteam-agent extension. */
 export function checkProtectedToolCall(toolName, input, options = {}) {
     if (toolName === "bash")
-        return checkProtectedBash(input);
+        return checkProtectedBash(input, options);
     return checkProtectedWrite(toolName, input, options);
 }
 export function assertNotProtectedPath(toolName, targetPath, options = {}) {

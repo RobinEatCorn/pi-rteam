@@ -16,14 +16,16 @@ import {
 import { RteamError, asErrorMessage } from "./errors.js";
 import { companyPaths } from "./company.js";
 import {
+  isPlainObject,
   readJsonFile,
+  readJsonIfExists,
   readTextFile,
   readTextFileIfExists,
   writeJsonAtomicSync,
 } from "./fs-utils.js";
 import { assertGenerationFile } from "./names.js";
 import { validateEmployeeName } from "./names.js";
-import { validatePermissions } from "./permissions.js";
+import { DEFAULT_PERMISSIONS, validatePermissions } from "./permissions.js";
 import { validateToolConfig, computeToolAllowlist } from "./tools.js";
 import { inspectGeneration, inspectSessionFile } from "./generation.js";
 import { scanEmployeeCost, type EmployeeCostScan } from "./cost.js";
@@ -228,6 +230,29 @@ function validateRuntime(value: unknown): NonNullable<EmployeeMetadata["runtime"
     };
   }
   return { ...(lastActiveAt === undefined ? {} : { lastActiveAt: lastActiveAt as string | null }) };
+}
+
+/**
+ * Read only the permission block of an employee's `employee.json`.
+ *
+ * This is what the tool-call guard uses, so it deliberately avoids
+ * `loadEmployee`: that path validates settings and generations and can even
+ * repair a broken profile, and a tool call must never trigger writes or throw
+ * while it is being authorized. Any problem (missing file, invalid JSON, bad
+ * permission value, invalid name) falls back to `DEFAULT_PERMISSIONS`, where
+ * `manage` is off — the guard fails closed.
+ */
+export function readEmployeePermissions(workspaceRoot: string, name: string): EmployeePermissions {
+  try {
+    const paths = employeePaths(workspaceRoot, name);
+    const raw = readJsonIfExists(paths.metadataPath);
+    if (!isPlainObject(raw)) return { ...DEFAULT_PERMISSIONS };
+    const permissions = raw.permissions;
+    if (!isPlainObject(permissions)) return { ...DEFAULT_PERMISSIONS };
+    return validatePermissions(permissions);
+  } catch {
+    return { ...DEFAULT_PERMISSIONS };
+  }
 }
 
 export function readEmployeeMetadata(employeeDir: string, expectedName?: string): EmployeeMetadata {
