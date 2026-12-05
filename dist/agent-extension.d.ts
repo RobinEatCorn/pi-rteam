@@ -1,5 +1,5 @@
 import { getEmployeeDetails, getEmployeeHistory, listEmployees, loadEmployee, readEmployeePermissions } from "./employee.js";
-import { consultMany, compactEmployee, delegateEmployee, delegateMany } from "./runtime.js";
+import { consultMany, compactEmployee, delegateEmployee, delegateMany, getEmployeeStatus } from "./runtime.js";
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
 import { type DelegateProgressUi } from "./progress.js";
@@ -21,6 +21,8 @@ export interface RteamAgentOperations {
     listEmployees: typeof listEmployees;
     getEmployeeDetails: typeof getEmployeeDetails;
     getEmployeeHistory: typeof getEmployeeHistory;
+    /** Read-only live status of one employee (delegates to `rteam status`). */
+    getEmployeeStatus: typeof getEmployeeStatus;
     delegateEmployee: typeof delegateEmployee;
     delegateMany: typeof delegateMany;
     consultMany: typeof consultMany;

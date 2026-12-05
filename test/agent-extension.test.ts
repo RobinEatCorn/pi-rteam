@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   createRteamAgentExtension,
@@ -15,6 +15,7 @@ import { loadEmployee } from "../src/employee.js";
 import { updateEmployee } from "../src/operations.js";
 import { readCompactRequest } from "../src/compact-request.js";
 import { handoffPath } from "../src/handoff.js";
+import { getEmployeeStatus } from "../src/runtime.js";
 import type { ConsultManyResult, CompactResult, DelegateResult } from "../src/runtime.js";
 import type { TargetProgress } from "../src/progress.js";
 import { makeWorkspace, recruitTestEmployee } from "./helpers.js";
@@ -59,12 +60,13 @@ interface Harness {
     delegate: Array<{ target: string; input: unknown; options: unknown }>;
     consult: Array<{ targets: string[]; input: unknown; options: unknown }>;
     compact: Array<{ target: string; options: unknown }>;
+    status: Array<{ target: string; options: unknown }>;
   };
 }
 
 function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs = {}): Harness {
   const identity = agentExtensionIdentity(workspaceRoot, name);
-  const calls: Harness["calls"] = { delegate: [], consult: [], compact: [] };
+  const calls: Harness["calls"] = { delegate: [], consult: [], compact: [], status: [] };
   const behavior: Harness["behavior"] = { models: [], thinkingLevels: [] };
   let thinkingLevel = stubs.thinkingLevel ?? "off";
   const toolRef: { value?: RteamToolDefinition } = {};
@@ -173,6 +175,25 @@ function makeHarness(workspaceRoot: string, name: string, stubs: BehaviorStubs =
           },
         })) satisfies ConsultManyResult[];
       }) as never,
+      getEmployeeStatus: (async (_workspace: string, target: string, options: unknown) => {
+        calls.status.push({ target, options });
+        return {
+          target,
+          active: true,
+          busy: false,
+          generation: 1,
+          sessionFile: join(identity.employeeDir, "sessions", "gen-0001.jsonl"),
+          model: "stub/stub-model",
+          thinking: "medium",
+          configuredModel: "stub/stub-model",
+          configuredThinking: "medium",
+          contextUsage: { tokens: 12_300, contextWindow: 200_000, percent: 6.15 },
+          tokens: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 30, cost: 0.002 },
+          cost: 0.002,
+          totalCost: 0.004,
+          uiWarnings: [],
+        };
+      }) as never,
       compactEmployee: (async (_workspace: string, target: string, options: unknown) => {
         calls.compact.push({ target, options });
         return {
@@ -250,6 +271,54 @@ async function invoke(
   ctx: RteamToolContext,
 ) {
   return harness.tool.execute("call-1", params, undefined, undefined, ctx);
+}
+
+/** Extension with the default operations (no stubs), for real error paths. */
+async function invokeDefaultOps(
+  workspaceRoot: string,
+  name: string,
+  params: Record<string, unknown>,
+  ctx: RteamToolContext,
+) {
+  const factory = createRteamAgentExtension(agentExtensionIdentity(workspaceRoot, name), {});
+  let tool: RteamToolDefinition | undefined;
+  factory({
+    registerTool: (definition: RteamToolDefinition) => {
+      tool = definition;
+    },
+    on: () => () => undefined,
+  } as unknown as RteamPiApi);
+  assert.ok(tool);
+  return tool.execute("call-default", params, undefined, undefined, ctx);
+}
+
+/** `status` wired to the real getEmployeeStatus but pointed at the fake pi binary. */
+async function invokeWithStatusProbe(
+  workspaceRoot: string,
+  name: string,
+  env: NodeJS.ProcessEnv,
+  params: Record<string, unknown>,
+  ctx: RteamToolContext,
+) {
+  const factory = createRteamAgentExtension(agentExtensionIdentity(workspaceRoot, name), {
+    operations: {
+      getEmployeeStatus: ((root: string, target: string, options: unknown) =>
+        getEmployeeStatus(root, target, {
+          ...(options as Record<string, unknown>),
+          piCommand: [process.execPath, resolve("test/fixtures/fake-pi.mjs")],
+          env,
+        })) as never,
+    },
+  });
+  let tool: RteamToolDefinition | undefined;
+  factory({
+    registerTool: (definition: RteamToolDefinition) => {
+      tool = definition;
+    },
+    on: () => () => undefined,
+  } as unknown as RteamPiApi);
+  assert.ok(tool);
+  return tool.execute("call-probe", params, undefined, undefined, ctx);
 }
 
 async function fire(harness: Harness, event: string, payload: unknown, ctx: RteamToolContext) {
@@ -392,6 +461,190 @@ test("the manage permission is re-read on every tool call and fails closed", asy
     metadata.permissions.manage = true;
     writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
     assert.equal(await attempt(), undefined, "manage is back");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status action returns stable JSON for the target employee without starting a task", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const result = await invoke(harness, { action: "status", target: "bob" }, fake.context);
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    const text = result.content[0]?.text ?? "";
+    // Machine-parseable, not a "6.15%" string.
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    assert.equal(parsed.target, "bob");
+    assert.deepEqual(parsed.contextUsage, { tokens: 12_300, contextWindow: 200_000, percent: 6.15 });
+    assert.equal(parsed.active, true);
+    assert.equal(parsed.busy, false);
+    assert.equal(parsed.generation, 1);
+    assert.equal(parsed.model, "stub/stub-model");
+    assert.equal(parsed.thinking, "medium");
+    assert.equal(parsed.configuredModel, "stub/stub-model");
+    assert.equal(parsed.configuredThinking, "medium");
+    assert.equal(parsed.cost, 0.002);
+    assert.equal(parsed.totalCost, 0.004);
+    assert.deepEqual(parsed.tokens, {
+      input: 10,
+      output: 20,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 30,
+      cost: 0.002,
+    });
+    assert.deepEqual(parsed.uiWarnings, []);
+
+    // The tool details mirror the JSON, and the probe received the real target.
+    const details = result.details as { action?: string; target?: string; result?: { target?: string } } | undefined;
+    assert.equal(details?.action, "status");
+    assert.equal(details?.target, "bob");
+    assert.equal(details?.result?.target, "bob");
+    assert.deepEqual(harness.calls.status.map((call) => call.target), ["bob"]);
+
+    // Read-only: no delegation, no compaction, no transcript entries, no UI.
+    assert.deepEqual(harness.calls.delegate, []);
+    assert.deepEqual(harness.calls.consult, []);
+    assert.deepEqual(harness.calls.compact, []);
+    assert.equal(harness.entries.length, 0);
+    assert.deepEqual(fake.widgets, []);
+    assert.deepEqual(fake.statuses, []);
+    assert.deepEqual(fake.notifications, []);
+
+    // An employee may inspect itself as well.
+    const self = await invoke(harness, { action: "status", target: "alice" }, fake.context);
+    assert.equal(self.isError, undefined, self.content[0]?.text);
+    assert.equal((JSON.parse(self.content[0]?.text ?? "{}") as { target?: string }).target, "alice");
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status action needs no permission and validates the target", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice", {
+      permissions: { delegate: false, consult: false, compactSelf: false, compactOthers: false, manage: false },
+    });
+    recruitTestEmployee(workspace, "bob");
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    // No manage/delegate permissions at all: reading status still works.
+    const allowed = await invoke(harness, { action: "status", target: "bob" }, fake.context);
+    assert.equal(allowed.isError, undefined, allowed.content[0]?.text);
+
+    const missing = await invoke(harness, { action: "status" }, fake.context);
+    assert.equal(missing.isError, true);
+    assert.match(missing.content[0]?.text ?? "", /target is required for status/);
+    assert.equal(harness.calls.status.length, 1, "a rejected call must not probe");
+
+    const many = await invoke(harness, { action: "status", target: ["bob", "alice"] }, fake.context);
+    assert.equal(many.isError, true);
+    assert.match(many.content[0]?.text ?? "", /exactly one employee/);
+
+    const wrongType = await invoke(harness, { action: "status", target: 42 }, fake.context);
+    assert.equal(wrongType.isError, true);
+    assert.match(wrongType.content[0]?.text ?? "", /INVALID_INPUT/);
+    assert.equal(harness.calls.status.length, 1);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status action reports an unknown employee as an error", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice");
+    // Default operations: the real EMPLOYEE_NOT_FOUND path is covered.
+    const result = await invokeDefaultOps(
+      workspace.root,
+      "alice",
+      { action: "status", target: "nobody" },
+      makeContext("rpc", workspace.root).context,
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.content[0]?.text ?? "", /EMPLOYEE_NOT_FOUND/);
+    assert.match(result.content[0]?.text ?? "", /does not exist/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("status action surfaces real pi context usage read-only (normal, null, missing window)", async () => {
+  const workspace = makeWorkspace();
+  try {
+    const recruited = recruitTestEmployee(workspace, "alice");
+    const sessionBefore = readFileSync(recruited.sessionFile, "utf8");
+    const context = makeContext("rpc", workspace.root).context;
+    const fakeEnv = (name: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+      FAKE_PI_LOG: join(workspace.root, name),
+      ...extra,
+    });
+
+    const run = async (params: {
+      log: string;
+      env: NodeJS.ProcessEnv;
+    }): Promise<Record<string, unknown>> => {
+      const result = await invokeWithStatusProbe(workspace.root, "alice", params.env, {
+        action: "status",
+        target: "alice",
+      }, context);
+      assert.equal(result.isError, undefined, result.content[0]?.text);
+      return JSON.parse(result.content[0]?.text ?? "{}") as Record<string, unknown>;
+    };
+
+    // pi reports a complete usage object: tokens + window + percent pass through.
+    const normal = await run({
+      log: "status-normal.log",
+      env: fakeEnv("status-normal.log", {
+        FAKE_PI_CONTEXT_WINDOW: "200000",
+        FAKE_PI_CONTEXT_TOKENS_STEPS: "12300",
+      }),
+    });
+    assert.deepEqual(normal.contextUsage, { tokens: 12_300, contextWindow: 200_000, percent: 6.15 });
+    assert.equal(normal.model, "fake/fake-model");
+    assert.equal(normal.active, true);
+    assert.equal(normal.busy, false);
+    assert.equal(normal.generation, 1);
+    assert.equal(typeof normal.cost, "number");
+
+    // Post-compaction: pi returns null tokens/percent. Never turned into 0%.
+    const nullUsage = await run({
+      log: "status-null.log",
+      env: fakeEnv("status-null.log", { FAKE_PI_CONTEXT_USAGE: "null" }),
+    });
+    assert.deepEqual(nullUsage.contextUsage, { tokens: null, contextWindow: 1_000, percent: null });
+
+    // No usage at all: the window from get_state is reported, with no invented percent.
+    const missing = await run({
+      log: "status-missing.log",
+      env: fakeEnv("status-missing.log", {
+        FAKE_PI_CONTEXT_USAGE: "missing",
+        FAKE_PI_CONTEXT_WINDOW: "200000",
+      }),
+    });
+    assert.deepEqual(missing.contextUsage, { contextWindow: 200_000 });
+
+    // The probe is read-only: RTEAM_APPLY_BEHAVIOR=0 in every child, and the
+    // target session file is byte-identical afterwards.
+    for (const log of ["status-normal.log", "status-null.log", "status-missing.log"]) {
+      const entries = readFileSync(join(workspace.root, log), "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const start = entries.find((entry) => entry.event === "start");
+      assert.ok(start, `fake pi start record missing in ${log}`);
+      assert.equal(start.applyBehavior, "0");
+      assert.equal(start.mode, "rpc");
+    }
+    assert.equal(readFileSync(recruited.sessionFile, "utf8"), sessionBefore);
   } finally {
     workspace.cleanup();
   }
@@ -1394,6 +1647,7 @@ test("non-delegate actions never touch the TUI progress panel", async () => {
       { action: "list" },
       { action: "show", target: "alice" },
       { action: "history", target: "alice" },
+      { action: "status", target: "alice" },
       { action: "consult", target: "bob", question: "status?" },
       { action: "compact", target: "self" },
     ];

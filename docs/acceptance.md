@@ -1533,3 +1533,115 @@ and missing source all exit 1 with a hint and create nothing.
   `clone-source-inactive` warning is the only trace of the source's state.
 - **The clone never inherits the source chat overlay**, locks or runtime
   directory; those are company-level or name-derived.
+
+---
+
+## 19. Employee-side `status` action
+
+> Date: 2026-12-03.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Report: `plan/rteam-agent-status-action-report.md`.
+
+Scope: the employee-side `rteam` tool gained a read-only `status` action:
+
+```json
+{ "action": "status", "target": "<employee>" }
+```
+
+It returns the same data as `rteam status <name> --json` (context usage, tokens,
+model/thinking, configured model/thinking, busy/active, generation, cost,
+`totalCost`, warnings, probe `error`) as stable JSON text.
+
+### 19.1 Contract
+
+| Property | Behavior |
+|---|---|
+| Permission | none (same class as `list`/`show`/`history`); any employee may query any employee, including itself |
+| Lock | none taken; the target's lock state is only *read* (`busy`/`lockOwner`) |
+| Side effects | none on rteam's side: the probe starts pi in RPC mode with `RTEAM_APPLY_BEHAVIOR=0` and read-only trust resolution; it never applies the configured model/thinking, never starts a task and never creates a generation. **pi itself** appends one `thinking_level_change` entry per RPC start (see 19.5) |
+| Reuse | delegates to `getEmployeeStatus()` — no separate RPC implementation |
+| Response | `JSON.stringify(status, null, 2)` in the tool text plus the same object in `details.result` |
+| `contextUsage` | `tokens`/`percent` may be `null`, `contextWindow`-only when pi reports no usage, or absent when the active model declares no window (`contextWarnings` explains it); never coerced to `0` |
+| Parameter rules | `target` is required and must name exactly one employee; missing / array / non-string → `INVALID_INPUT`; unknown name → `EMPLOYEE_NOT_FOUND` |
+| Progress UI | none (not a delegate action; no widget, no status line, no transcript entry) |
+
+### 19.2 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 344/344 | +4 over the 340 baseline |
+| `npm run compile` | ✅ | `dist/` rebuilt from `src/` |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build |
+| `npm run acceptance` | ✅ | typecheck + tests + compile + CLI smoke |
+
+| Area | Assertion |
+|---|---|
+| success shape | the tool text parses as JSON and carries `target`, `active`, `busy`, `generation`, `sessionFile`, `model`, `thinking`, `configuredModel`, `configuredThinking`, `contextUsage`, `tokens`, `cost`, `totalCost`, `uiWarnings`; `details.result` mirrors it |
+| real pi probe (normal) | fake pi reports `{tokens: 12300, contextWindow: 200000, percent: 6.15}` and it is passed through unchanged |
+| real pi probe (null) | post-compaction `{tokens: null, contextWindow: 1000, percent: null}` survives as null (never `0%`) |
+| real pi probe (missing usage) | `{contextWindow: 200000}` only — window from `get_state`, no invented percent |
+| read-only probe (fake pi) | every child process logs `applyBehavior: "0"` and `mode: "rpc"`, and the target session file is byte-identical afterwards |
+| no permission needed | an employee with `delegate`/`consult`/`compact*`/`manage` all disabled can query status |
+| self status | `target: "<own name>"` works |
+| parameter validation | missing target → `target is required for status` and **no probe runs**; array of two → `exactly one employee`; non-string → `INVALID_INPUT`; unknown name → `EMPLOYEE_NOT_FOUND` |
+| no side effects | the call adds no delegate/consult/compact calls, no transcript entries, no widgets/status lines and no notifications |
+| action registry | `status` is part of the tool description, the action enum, the prompt guidelines, and the "read-only actions paint nothing" regression test |
+
+### 19.3 Manual acceptance matrix (⏳ pending)
+
+| # | Scenario | Status | Expected observation |
+|---|---|---|---|
+| 1 | `manage`-less employee asks for `status` of a running teammate in a real TUI | ⏳ pending | JSON shows `busy: true` with a lock owner; the teammate's run is unaffected |
+| 2 | `status` of an employee whose provider model has no `contextWindow` | ⏳ pending | `contextUsage` absent/short plus a `model-context-window-missing` warning |
+| 3 | `status` while the observer itself is `delegate`-ing | ⏳ pending | the probe returns promptly and does not queue behind the caller's own lock |
+
+### 19.4 Boundaries
+
+- The probe spawns a short-lived `pi` RPC child per call; it is not free. Repeated
+  polling in a tight loop is the caller's responsibility.
+- `status` reports the *session* model/thinking that pi has loaded plus the
+  employee's *configured* values; it never applies the configured values (that is
+  the extension's job at the next authoritative start).
+- `cost` is pi's number for the current generation; `totalCost` comes from the
+  local deduplicated scan across generations and may be absent if the scan fails
+  (`costWarnings`).
+- `error` only covers the RPC probe; profile-level problems (invalid
+  `employee.json`, missing generation) still fail the whole call with the usual
+  error codes.
+
+### 19.5 Finding: pi appends to the session on every RPC start (pre-existing)
+
+While verifying "never writes the target session", a real `pi` 1.7.0 RPC probe was
+run three ways. All three sessions started from an identical file:
+
+| Probe | Session appended | `get_session_stats().tokens` |
+|---|---|---|
+| raw `pi --mode rpc --session <file>` (no rteam extension, no rteam code) | **+1 line** (`{"type":"thinking_level_change",…,"thinkingLevel":"off"}`) | reported normally |
+| `rteam status <name>` (existing CLI command, same `getEmployeeStatus`) | **+1 line per run** (repeated runs keep appending) | reported normally |
+| raw `pi --mode rpc --no-session --session <file>` | 0 lines | `input/output/…: 0` — the session is not loaded |
+
+So the write comes from pi's own session bookkeeping, not from rteam, and it is
+shared with the pre-existing `rteam status` command. pi's `--no-session` flag
+suppresses it but destroys the numbers status exists to report, so rteam keeps
+loading the session. Consequences and options:
+
+- Repeated `status` calls (CLI or tool) add one small entry per probe to the
+  target's session; this changes its mtime and therefore `recentActivity`.
+- rteam's own code writes nothing: no generation, no lock, no task, no
+  `employee.json`/`settings.json` change, and `RTEAM_APPLY_BEHAVIOR=0` reaches
+  every child.
+- A strictly zero-write status would have to stop starting pi and derive
+  tokens/context from the session file locally (`rteam` already mirrors pi's
+  token calculation for the progress estimate, and `rteam show` stays file-only),
+  at the cost of pi's authoritative numbers. That redesign is deliberately **not**
+  part of this change; it needs an explicit decision because it changes the
+  existing `rteam status` semantics.

@@ -21,6 +21,7 @@ import {
   compactEmployee,
   delegateEmployee,
   delegateMany,
+  getEmployeeStatus,
   type ConsultManyResult,
   type CompactResult,
   type DelegateManyResult,
@@ -74,6 +75,8 @@ export interface RteamAgentOperations {
   listEmployees: typeof listEmployees;
   getEmployeeDetails: typeof getEmployeeDetails;
   getEmployeeHistory: typeof getEmployeeHistory;
+  /** Read-only live status of one employee (delegates to `rteam status`). */
+  getEmployeeStatus: typeof getEmployeeStatus;
   delegateEmployee: typeof delegateEmployee;
   delegateMany: typeof delegateMany;
   consultMany: typeof consultMany;
@@ -96,6 +99,7 @@ const DEFAULT_OPERATIONS: RteamAgentOperations = {
   listEmployees,
   getEmployeeDetails,
   getEmployeeHistory,
+  getEmployeeStatus,
   delegateEmployee,
   delegateMany,
   consultMany,
@@ -196,6 +200,7 @@ const ACTIONS = [
   "list",
   "show",
   "history",
+  "status",
   "delegate",
   "consult",
   "compact",
@@ -861,6 +866,25 @@ export function createRteamAgentExtension(
       };
     }
 
+    if (action === "status") {
+      // Read-only, like list/show/history: no permission and no lock. `target`
+      // is required so the caller always sees which employee the numbers
+      // belong to; querying yourself is just `target: "<own name>"`.
+      const target = oneTargetOf(params, "");
+      if (!target) throw new RteamError("INVALID_INPUT", "target is required for status");
+      const status = await operations.getEmployeeStatus(
+        identity.workspaceRoot,
+        target,
+        runnerOptions(params, signal),
+      );
+      // Stable JSON: agents parse the numbers, so never reduce this to a
+      // percentage string. `contextUsage` may legitimately be null/absent.
+      return {
+        text: JSON.stringify(status, null, 2),
+        details: { action, ok: true, caller: identity.employee, target, result: status },
+      };
+    }
+
     if (action === "delegate") {
       assertPermission(caller, "delegate");
       const targets = targetsOf(params);
@@ -1331,11 +1355,12 @@ export function createRteamAgentExtension(
       name: RTEAM_TOOL_NAME,
       label: "rteam",
       description:
-        "Collaborate inside the rteam company. Actions: list, show, history, delegate, consult, compact, recruit, update, fire, rename. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
+        "Collaborate inside the rteam company. Actions: list, show, history, status, delegate, consult, compact, recruit, update, fire, rename, clone. Caller identity and permissions are enforced by rteam; the model cannot choose who it is.",
       promptSnippet:
-        "Use rteam to list employees, delegate work, consult teammates, compact sessions, or manage the company when allowed.",
+        "Use rteam to list employees, read their live status, delegate work, consult teammates, compact sessions, or manage the company when allowed.",
       promptGuidelines: [
         "Use rteam action=list/show/history to inspect the company before delegating or consulting.",
+        "Use rteam action=status with target (required, one employee) to read that employee's live context usage, tokens, model/thinking, busy state, generation and cost. It is read-only on rteam's side: it never starts a task on the target and never creates a generation.",
         "Use rteam action=delegate with target and task to hand work to another employee; the call returns when every target settled.",
         "Different employees can work in parallel: pass several targets to one delegate call, or write several independent delegate calls (for example Promise.all in codemode). Same-employee calls queue on the employee lock instead of running together.",
         "Delegation is limited to 3 levels and cannot loop back to an employee already in the current chain.",

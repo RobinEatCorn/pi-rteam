@@ -1424,7 +1424,7 @@ The extension registers one `rteam` tool:
 
 | Action | Permission | Behavior |
 |---|---|---|
-| `list`, `show`, `history` | none | Read company/profile/generation data |
+| `list`, `show`, `history`, `status` | none | Read company/profile/generation data; `status` is a read-only live probe of one employee |
 | `delegate` | `delegate` | Run one or more other active employees; different targets run in parallel, the same target queues |
 | `consult` | `consult` | Snapshot consultation of the current or a given generation; never writes the target session |
 | `compact` self | `compactSelf` | Safe-point self-compaction |
@@ -1432,6 +1432,51 @@ The extension registers one `rteam` tool:
 | `rename` | `manage` | Hard-rename an idle employee (never the caller itself) |
 | `clone` | `manage` | Copy an idle employee's configuration into a new employee (never the caller itself) |
 | `recruit`, `update`, `fire` | `manage` | Administrative operations |
+
+`status` takes a required `target` (exactly one employee, itself included) and
+returns the same data as `rteam status <name> --json` as **stable JSON text**, so
+an agent can parse it instead of scraping a percentage:
+
+```json
+{
+  "target": "bob",
+  "active": true,
+  "busy": false,
+  "generation": 1,
+  "sessionFile": "/workspace/.rteam/employees/bob/sessions/gen-0001.jsonl",
+  "model": "deepseek/deepseek-v4-pro",
+  "thinking": "high",
+  "configuredModel": "deepseek/deepseek-v4-pro",
+  "configuredThinking": "high",
+  "contextUsage": { "tokens": 12300, "contextWindow": 200000, "percent": 6.15 },
+  "tokens": { "input": 10, "output": 20, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 30, "cost": 0.002 },
+  "cost": 0.002,
+  "totalCost": 0.004,
+  "uiWarnings": []
+}
+```
+
+- It requires **no permission** and takes **no lock**: like `list`/`show`/`history`
+  any employee may inspect any other employee.
+- The probe is read-only on rteam's side. It reuses `getEmployeeStatus()` (the
+  same RPC path as `rteam status`), which starts pi with `RTEAM_APPLY_BEHAVIOR=0`
+  and read-only trust resolution, never applies the employee's configured
+  model/thinking, never starts a task, and never creates a generation.
+- Known boundary, shared with `rteam status`: **pi itself** appends one
+  `thinking_level_change` entry to the target session file whenever an RPC
+  session starts (verified against raw `pi --mode rpc` with no rteam extension at
+  all). Reading the session is what makes token/context numbers possible; pi's
+  `--no-session` suppresses the entry but also reports zero tokens, so rteam does
+  not use it. `rteam show` stays completely file-only, and repeated `status`
+  calls therefore add one small entry each.
+- `contextUsage` may be `{ "tokens": null, "percent": null }` after a compaction,
+  may contain only `contextWindow` when pi reports no usage, and may be absent
+  when the active model declares no `contextWindow`; `contextWarnings` then
+  explains it. A missing number is never replaced by `0`.
+- `error` is set when the RPC probe itself failed; the rest of the object (lock
+  state, generation, configured model/thinking, cost scan) is still returned.
+- Omitting `target`, passing several names, or a non-string target is rejected
+  with `INVALID_INPUT`; an unknown name fails with `EMPLOYEE_NOT_FOUND`.
 
 `consult` accepts `question`, `target` (one or an array), `concurrency`,
 `timeoutSeconds`, and `generation` (1-based integer; omitted = current). A
