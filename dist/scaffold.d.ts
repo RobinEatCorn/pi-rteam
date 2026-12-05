@@ -1,4 +1,4 @@
-import { type RecruitEmployeeInput, type RecruitEmployeeResult } from "./types.js";
+import { type Diagnostic, type EmployeePermissions, type EmployeeToolConfig, type RecruitEmployeeInput, type RecruitEmployeeResult, type ResourceLinkResult, type SkillInstallInput } from "./types.js";
 export interface RecruitEmployeeOptions {
     workspaceRoot?: string;
     /** Directory containing the global auth.json/models.json. Defaults to ~/.pi/agent. */
@@ -52,6 +52,47 @@ export declare function defaultEmployeeSettings(): Record<string, unknown>;
 /** Copy a skill directory into an employee profile through a temp directory + rename. */
 export declare function installSkillFromDir(employeeDir: string, sourceDir: string, name?: string): string;
 export declare function removeSkillFromEmployee(employeeDir: string, name: string): void;
+export interface CreateEmployeeProfileOptions {
+    workspaceRoot: string;
+    companyDir: string;
+    /** Profile directory to create. Must not exist yet; it may be a staging path. */
+    employeeDir: string;
+    /**
+     * Employee directory baked into the generated wrapper identity. Defaults to
+     * `employeeDir`; a clone passes the *published* path while writing into a
+     * staging directory, so the wrapper never points at a temporary path.
+     */
+    identityEmployeeDir?: string;
+    /** Employee name written into the metadata and the generated wrapper. */
+    name: string;
+    /** ISO timestamp used for metadata, the initial generation and the session header. */
+    now: string;
+    permissions: EmployeePermissions;
+    tools: EmployeeToolConfig;
+    settings: Record<string, unknown>;
+    agentsMd: string;
+    description: string;
+    skills?: SkillInstallInput[];
+    active?: boolean;
+    globalAgentDir?: string;
+    /** Extra warnings collected before the profile files are written. */
+    warnings?: Diagnostic[];
+}
+export interface CreatedEmployeeProfile {
+    /** Absolute path of the initial (gen-0001) session file. */
+    sessionFile: string;
+    resources: ResourceLinkResult[];
+    warnings: Diagnostic[];
+}
+/**
+ * Materialise a complete employee profile in `options.employeeDir`.
+ *
+ * The directory must not exist yet; it is created here and removed again when
+ * any step fails, so a caller never observes a half-written profile. `recruit`
+ * passes the final directory, `clone` passes a staging directory that is
+ * published with a single `rename` once everything has been written.
+ */
+export declare function createEmployeeProfile(options: CreateEmployeeProfileOptions): CreatedEmployeeProfile;
 export declare function recruitEmployee(input: RecruitEmployeeInput, options?: RecruitEmployeeOptions): RecruitEmployeeResult;
 /** Read settings.json if present, used by update tests and future CLI commands. */
 export declare function readEmployeeSettings(employeeDir: string): Record<string, unknown>;

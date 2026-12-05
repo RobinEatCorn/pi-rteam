@@ -150,6 +150,39 @@ export interface RecruitEmployeeResult {
     resources: ResourceLinkResult[];
     warnings: Diagnostic[];
 }
+export interface CloneEmployeeInput {
+    /** Name of the new employee. Must differ from the source name. */
+    name: string;
+    /** Replaces the copied description. */
+    description?: string;
+    /** Merged over the copied permissions. */
+    permissions?: Partial<EmployeePermissions>;
+    /** Merged over the copied tool configuration. */
+    tools?: Partial<EmployeeToolConfig>;
+    /** Deep-merged over the copied (filtered) settings. */
+    settings?: Record<string, unknown>;
+    /** Replaces the copied AGENTS.md. */
+    agentsMd?: string;
+    /** Copy non-generated files from the source `extensions/` directory. */
+    withExtensions?: boolean;
+    globalAgentDir?: string;
+    now?: Date;
+}
+export interface CloneEmployeeResult {
+    source: string;
+    name: string;
+    employeeDir: string;
+    sessionFile: string;
+    generation: number;
+    resources: ResourceLinkResult[];
+    /** Human-readable list of what the clone carries over from the source. */
+    copied: string[];
+    /** Files copied out of the source `extensions/` directory (opt-in). */
+    copiedExtensions: string[];
+    /** Source top-level entries that were deliberately not copied. */
+    excluded: string[];
+    warnings: Diagnostic[];
+}
 export interface UpdateEmployeeInput {
     description?: string;
     permissions?: Partial<EmployeePermissions>;

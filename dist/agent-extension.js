@@ -7,7 +7,7 @@ import { consultMany, compactEmployee, delegateEmployee, delegateMany, } from ".
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, parseModelSpec, updateEmployee } from "./operations.js";
 import { DelegateProgressRegistry, } from "./progress.js";
-import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked, } from "./management.js";
+import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, cloneEmployeeLocked, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked, } from "./management.js";
 import { assertDelegationAllowed, readDelegationPath, } from "./delegation.js";
 import { parseThinkingLevel, readConfiguredBehavior } from "./thinking.js";
 import { checkProtectedToolCall } from "./guard.js";
@@ -32,6 +32,7 @@ const DEFAULT_OPERATIONS = {
     fireEmployee,
     fireEmployeeLocked,
     renameEmployeeLocked,
+    cloneEmployeeLocked,
 };
 /**
  * `RTEAM_APPLY_BEHAVIOR=0` disables applying the employee model/thinking.
@@ -53,6 +54,7 @@ const ACTIONS = [
     "update",
     "fire",
     "rename",
+    "clone",
 ];
 const RTEAM_TOOL_SCHEMA = {
     type: "object",
@@ -92,6 +94,7 @@ const RTEAM_TOOL_SCHEMA = {
         includeInactive: { type: "boolean" },
         purge: { type: "boolean" },
         confirmPurge: { type: "boolean" },
+        withExtensions: { type: "boolean" },
         timeoutSeconds: { type: "number" },
         lockTimeoutSeconds: { type: "number" },
         concurrency: { type: "number" },
@@ -837,6 +840,64 @@ export function createRteamAgentExtension(identity, options = {}) {
                 },
             };
         }
+        if (action === "clone") {
+            assertPermission(caller, "manage");
+            const target = oneTargetOf(params, identity.employee);
+            const newName = stringParam(params, "name");
+            if (newName === undefined || newName.trim().length === 0) {
+                throw new RteamError("INVALID_INPUT", "clone requires name (the new employee name)");
+            }
+            if (target === identity.employee) {
+                // The caller holds its own employee lock, so cloning itself could only
+                // fail with EMPLOYEE_BUSY; say so directly instead of leaking that.
+                throw new RteamError("INVALID_INPUT", "An employee cannot clone itself", {
+                    hint: "Ask the operator (or another employee with manage) to clone you.",
+                });
+            }
+            const description = stringParam(params, "description");
+            const permissions = permissionsParam(params);
+            const tools = toolsParam(params);
+            const settings = params.settings;
+            if (settings !== undefined && (typeof settings !== "object" || settings === null || Array.isArray(settings))) {
+                throw new RteamError("INVALID_INPUT", "settings must be an object");
+            }
+            const agentsMd = stringParam(params, "agentsMd");
+            const result = await operations.cloneEmployeeLocked(identity.workspaceRoot, target, {
+                name: newName.trim(),
+                ...(description === undefined ? {} : { description }),
+                ...(permissions === undefined ? {} : { permissions }),
+                ...(tools === undefined ? {} : { tools }),
+                ...(agentsMd === undefined ? {} : { agentsMd }),
+                ...(settings === undefined ? {} : { settings: settings }),
+                ...(booleanParam(params, "withExtensions") === true ? { withExtensions: true } : {}),
+            }, managementLockOptions(params, signal));
+            return {
+                text: [
+                    `Cloned ${result.source} -> ${result.name}.`,
+                    `Directory: ${result.employeeDir}`,
+                    `Session: ${result.sessionFile} (generation ${result.generation})`,
+                    `Copied: ${result.copied.join(", ")}`,
+                    ...(result.excluded.length === 0 ? [] : [`Not copied: ${result.excluded.join(", ")}`]),
+                    ...result.warnings.map((entry) => `Warning: ${entry.message}`),
+                ].join("\n"),
+                details: {
+                    action,
+                    ok: true,
+                    caller: identity.employee,
+                    target,
+                    result: {
+                        source: result.source,
+                        name: result.name,
+                        employeeDir: result.employeeDir,
+                        sessionFile: result.sessionFile,
+                        generation: result.generation,
+                        copied: result.copied,
+                        excluded: result.excluded,
+                        warnings: result.warnings,
+                    },
+                },
+            };
+        }
         assertPermission(caller, "manage");
         const target = oneTargetOf(params, identity.employee);
         const purge = booleanParam(params, "purge") === true;
@@ -999,6 +1060,7 @@ export function createRteamAgentExtension(identity, options = {}) {
                 "Use rteam action=compact with target=\"self\" to request self-compaction; in RPC tasks it runs at the task boundary.",
                 "Use rteam action=update with target and model/thinking to change an employee's configured model or thinking level (clearThinking removes the thinking override).",
                 "Use rteam action=rename with target (current name) and name (new name) to hard-rename an idle employee; it never keeps an alias and refuses when the employee is busy.",
+                "Use rteam action=clone with target (source) and name (new name) to copy an idle employee's configuration into a new employee; session history is never copied and an employee cannot clone itself.",
                 "Never claim to be another employee: the caller identity comes from the rteam profile, not from tool arguments.",
             ],
             parameters: RTEAM_TOOL_SCHEMA,

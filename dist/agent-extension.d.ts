@@ -3,7 +3,7 @@ import { consultMany, compactEmployee, delegateEmployee, delegateMany } from "./
 import { recruitEmployee } from "./scaffold.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
 import { type DelegateProgressUi } from "./progress.js";
-import { fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked } from "./management.js";
+import { cloneEmployeeLocked, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked } from "./management.js";
 /**
  * The generated employee wrapper supplies these values. The model can never
  * choose the caller identity through tool arguments.
@@ -32,6 +32,7 @@ export interface RteamAgentOperations {
     fireEmployee: typeof fireEmployee;
     fireEmployeeLocked: typeof fireEmployeeLocked;
     renameEmployeeLocked: typeof renameEmployeeLocked;
+    cloneEmployeeLocked: typeof cloneEmployeeLocked;
 }
 export interface RteamAgentOptions {
     operations?: Partial<RteamAgentOperations>;

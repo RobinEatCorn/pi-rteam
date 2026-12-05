@@ -292,6 +292,7 @@ rteam history <name> [--json]
 rteam recruit <name> [options]
 rteam update <name> [options]
 rteam rename <old> <new> [--lock-timeout <seconds>] [--json]
+rteam clone <source> <new> [options]
 rteam fire <name> [--purge --yes] [--json]
 rteam doctor [--global-agent-dir <dir>] [--json]
 ```
@@ -389,6 +390,56 @@ default 30 s) plus a non-blocking employee lock. If a write fails after the
 directory was moved, rteam moves it back and restores the previous metadata; if
 that rollback is impossible the command fails loudly with manual-repair
 instructions instead of pretending to succeed.
+
+`clone` creates a new employee from the **configuration** of an existing one:
+
+```bash
+rteam clone alice bob
+rteam clone alice bob --with-extensions --json
+```
+
+```text
+--description <text>      replace the copied description
+--permission <name=true>  override a copied permission; repeatable
+--tool-allow/--tool-deny/--tool-extension <name>   override the copied tool config
+--setting <key=json>      deep-merge one settings key; repeatable
+--agents <file>           replace the copied AGENTS.md
+--with-extensions         copy source files from extensions/ (never the wrapper)
+--global-agent-dir <dir>  credential source (default: ~/.pi/agent)
+--lock-timeout <seconds>  maximum time to wait for the locks (default: 30)
+--json
+```
+
+What a clone carries over:
+
+| Copied | Regenerated or re-created | Never copied |
+|---|---|---|
+| `description`, `permissions` (including `manage`), `tools` | `employee.json` (new name, new timestamps, `active: true`) | `sessions/` and every generation — a clone starts at `gen-0001` |
+| behaviour settings (`defaultTools`, `compaction`, `defaultModel`, `defaultProvider`, `defaultThinkingLevel`, custom keys) | `extensions/rteam-agent.ts` for the new identity | `auth.json`/`models.json` **bytes** (the clone links the configured global agent dir) |
+| `AGENTS.md` (custom text verbatim; the neutral template is regenerated) | `sessions/gen-0001.jsonl` (new session id) | `trust.json`, `models-store.json`, `bin/`, plugin caches |
+| `skills/**` (only directories with `SKILL.md`) | | unknown top-level entries |
+
+- Host/runtime settings keys are filtered with a warning: `lastChangelogVersion`,
+  `sessionDir`, `defaultProjectTrust`, `telemetry`, `packages`, `extensions`,
+  `skills`, `prompts`, `themes`, `keybindings`. Override them with `--setting`
+  when the clone really needs them.
+- A custom `AGENTS.md` is copied verbatim, plus a warning when it still mentions
+  the source name or the source directory. It is never rewritten automatically.
+- Copied skills are checked for symlinks that resolve outside the skill
+  directory; such a skill is skipped with a warning instead of importing an
+  outside file. Non-generated `extensions/*` are opt-in (`--with-extensions`) and
+  are also symlink-checked; the generated wrapper is always rewritten.
+- A custom `extensions/rteam-agent.ts` aborts the clone
+  (`EMPLOYEE_EXTENSION_CUSTOM`), because the wrapper embeds the source identity.
+- The clone must be **idle** (company lock + non-blocking source lock): a running
+  or queued employee fails immediately with `EMPLOYEE_BUSY`. Inactive employees
+  can be cloned, and the clone is created active.
+- Everything is written into a hidden staging directory inside
+  `.rteam/employees/` and published with a single `rename`, so a failure leaves
+  neither a partial employee nor a modified source. The source is only read;
+  cloning never repairs or rewrites it.
+- Copying `manage: true` produces a warning (the clone administers `.rteam/` like
+  the source); pass `--permission manage=false` to drop it.
 
 `doctor` checks Node.js, pi, the installed `dist/`, global auth/models, the
 current workspace, and lock writability. It is read-only and can be run outside a
@@ -1379,6 +1430,7 @@ The extension registers one `rteam` tool:
 | `compact` self | `compactSelf` | Safe-point self-compaction |
 | `compact` other | `compactOthers` | Compact another employee with its lock |
 | `rename` | `manage` | Hard-rename an idle employee (never the caller itself) |
+| `clone` | `manage` | Copy an idle employee's configuration into a new employee (never the caller itself) |
 | `recruit`, `update`, `fire` | `manage` | Administrative operations |
 
 `consult` accepts `question`, `target` (one or an array), `concurrency`,
@@ -1396,6 +1448,13 @@ When one target fails, `details.result` still holds every target (in input order
 `rename` takes `target` (current name) and `name` (new name). It refuses to rename
 the caller itself: the running extension embeds the caller's identity, so a
 self-rename would leave the process pointing at a directory that no longer exists.
+
+`clone` takes `target` (source name) and `name` (new name), plus the optional
+`description`, `permissions`, `tools`, `settings`, `agentsMd`, and
+`withExtensions` overrides. It refuses to clone the caller itself, which holds
+its own employee lock and could only fail with `EMPLOYEE_BUSY`. Session history
+is never copied and the clone starts at generation 1; see the CLI `clone`
+section above for the exact copy/exclude rules.
 
 `recruit` accepts `model` and `thinking`; `update` accepts `model`, `thinking`,
 and `clearThinking` (deletes `settings.defaultThinkingLevel`). Passing `thinking`

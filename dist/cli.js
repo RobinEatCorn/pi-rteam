@@ -9,7 +9,7 @@ import { getEmployeeDetails, getEmployeeHistory, listEmployees } from "./employe
 import { RteamError, asErrorMessage, isRteamError } from "./errors.js";
 import { parseModelSpec } from "./operations.js";
 import { parsePermissionAssignment } from "./permissions.js";
-import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked, } from "./management.js";
+import { DEFAULT_MANAGEMENT_LOCK_TIMEOUT_MS, cloneEmployeeLocked, fireEmployeeLocked, recruitEmployeeLocked, renameEmployeeLocked, updateEmployeeLocked, } from "./management.js";
 import { formatConfiguredModel, formatConfiguredThinking, parseThinkingLevel, readConfiguredBehavior, } from "./thinking.js";
 import { chatEmployee } from "./chat.js";
 import { formatCost } from "./cost.js";
@@ -494,6 +494,80 @@ async function runRename(args) {
     }
     return 0;
 }
+const CLONE_USAGE = `Usage: rteam clone <source> <new> [options]
+
+Copies the configuration of an idle employee into a new one: description,
+permissions, tools, behaviour settings, AGENTS.md and skills. Metadata, the
+generated extension wrapper and a fresh generation are created for the clone;
+session history, credentials, caches and trust decisions are never copied.
+
+Options:
+  --description <text>      Replace the copied description
+  --permission <name=true>  Override a copied permission (repeatable)
+  --tool-allow <name>       Add a tool (repeatable)
+  --tool-deny <name>        Remove a tool (repeatable)
+  --tool-extension <name>   Declare an extension tool (repeatable)
+  --setting <key=json>      Deep-merge a settings key (repeatable)
+  --agents <file>           Replace the copied AGENTS.md
+  --with-extensions         Copy source files from extensions/ (except the wrapper)
+  --global-agent-dir <dir>  Credentials source (default: ~/.pi/agent)
+  --lock-timeout <seconds>  Maximum time to wait for the locks (default: 30)
+  --json`;
+async function runClone(args) {
+    const parsed = parseCommand(args, {
+        description: { type: "string" },
+        permission: { type: "string", multiple: true },
+        "tool-allow": { type: "string", multiple: true },
+        "tool-deny": { type: "string", multiple: true },
+        "tool-extension": { type: "string", multiple: true },
+        setting: { type: "string", multiple: true },
+        agents: { type: "string" },
+        "with-extensions": { type: "boolean" },
+        "global-agent-dir": { type: "string" },
+        "lock-timeout": { type: "string" },
+    }, CLONE_USAGE);
+    if (parsed.values.help) {
+        process.stdout.write(`${CLONE_USAGE}\n`);
+        return 0;
+    }
+    const sourceName = requiredPositional(parsed.positionals, 0, "source employee name", CLONE_USAGE);
+    const name = requiredPositional(parsed.positionals, 1, "new employee name", CLONE_USAGE);
+    assertNoExtraPositionals(parsed.positionals, 2, CLONE_USAGE);
+    const description = getString(parsed.values, "description");
+    const agentsFile = getString(parsed.values, "agents");
+    const permissions = parsePermissions(getStrings(parsed.values, "permission"));
+    const tools = toolPatchFromValues(parsed.values);
+    const settings = parseSettingAssignments(getStrings(parsed.values, "setting"));
+    const globalAgentDir = getString(parsed.values, "global-agent-dir");
+    const input = {
+        name,
+        ...(description === undefined ? {} : { description }),
+        ...(permissions === undefined ? {} : { permissions }),
+        ...(tools === undefined ? {} : { tools }),
+        ...(settings === undefined ? {} : { settings }),
+        ...(agentsFile === undefined ? {} : { agentsMd: readFileSync(resolve(agentsFile), "utf8") }),
+        ...(parsed.values["with-extensions"] === true ? { withExtensions: true } : {}),
+    };
+    const result = await cloneEmployeeLocked(companyRootFromCwd(), sourceName, input, {
+        ...(globalAgentDir === undefined ? {} : { globalAgentDir: resolve(globalAgentDir) }),
+        lockTimeoutMs: parseManagementLockTimeout(parsed),
+        onWait: lockWaitNotice("company"),
+    });
+    if (parsed.values.json) {
+        printJson(result);
+    }
+    else {
+        process.stdout.write(`Cloned ${result.source} -> ${result.name}\n`);
+        process.stdout.write(`Directory: ${result.employeeDir}\n`);
+        process.stdout.write(`Session: ${result.sessionFile} (generation ${result.generation})\n`);
+        process.stdout.write(`Copied: ${result.copied.join(", ")}\n`);
+        if (result.excluded.length > 0) {
+            process.stdout.write(`Not copied: ${result.excluded.join(", ")}\n`);
+        }
+        printDiagnostics(result.warnings);
+    }
+    return 0;
+}
 function parseTimeoutSeconds(value, fallbackMs = 600_000) {
     if (value === undefined)
         return fallbackMs;
@@ -934,6 +1008,7 @@ Commands:
   history <name>               Show generation files
   fire <name>                  Mark inactive (or --purge --yes to delete)
   rename <old> <new>           Rename an idle employee (no alias, history kept)
+  clone <source> <new>         Copy an idle employee's configuration into a new one
   delegate <name...>           Hand a task to one or more employees
   consult <name...>            Ask one-shot questions without writing their sessions
   compact <name>               Compact and create a new generation
@@ -970,6 +1045,8 @@ export async function main(argv = process.argv.slice(2)) {
                 return await runFire(args);
             case "rename":
                 return await runRename(args);
+            case "clone":
+                return await runClone(args);
             case "delegate":
                 return await runDelegate(args);
             case "consult":

@@ -1412,3 +1412,124 @@ clause.
 - **A broken `employee.json` denies `manage`.** The guard fails closed, so a
   `manage` employee cannot use its own broken profile to authorise itself; an
   operator (`rteam update`) must repair it.
+
+---
+
+## 18. Employee clone
+
+> Date: 2026-12-03.
+> Environment: Linux/WSL2, Node.js 24.16.0, npm 11.13.0, pi 1.7.0.
+> Plan: `plan/rteam-employee-clone.md`; report: `plan/rteam-employee-clone-report.md`.
+
+Scope: `rteam clone <source> <new>` and the employee-side `rteam` action `clone`
+copy the configuration of an idle employee into a new employee. Metadata, the
+generated wrapper and the initial generation are re-created; session history,
+credentials, caches and trust decisions are never copied.
+
+### 18.1 Copy / exclude boundary
+
+| Content | Behavior |
+|---|---|
+| `description`, `permissions`, `tools` | copied (overridable) |
+| behaviour settings | copied, minus the host/runtime keys (`lastChangelogVersion`, `sessionDir`, `defaultProjectTrust`, `telemetry`, `packages`, `extensions`, `skills`, `prompts`, `themes`, `keybindings`), which are dropped with a warning |
+| `AGENTS.md` | the neutral template is regenerated for the new name; custom text is copied verbatim with a warning when it names the source |
+| `skills/**` | copied for directories containing `SKILL.md`; a skill whose tree contains a symlink resolving outside itself is skipped with a warning |
+| `extensions/*` | not copied by default (`--with-extensions` / `withExtensions: true`); escaping symlinks are skipped; the generated wrapper is always rewritten |
+| `employee.json` | regenerated: new name, new timestamps, `active: true`, generation 1 |
+| `sessions/**` | excluded; the clone gets one new `gen-0001.jsonl` header and nothing else |
+| `auth.json`/`models.json` | re-linked from the configured global agent dir; source bytes are never copied |
+| `trust.json`, `models-store.json`, `bin/`, plugin caches, unknown entries | excluded and reported |
+
+### 18.2 Automated checks
+
+```bash
+npm run typecheck
+npx tsx --test test/*.test.ts
+npm run compile
+npm run check-dist
+npm run acceptance
+```
+
+| Command | Result | Notes |
+|---|---|---|
+| `npm run typecheck` | ✅ | no diagnostics |
+| `npx tsx --test test/*.test.ts` | ✅ 340/340 | +23 over the 317 baseline |
+| `npm run compile` | ✅ | `dist/` rebuilt from `src/` |
+| `npm run check-dist` | ✅ | `dist/` matches a clean build |
+| `npm run acceptance` | ✅ | typecheck + tests + compile + CLI smoke |
+
+| Area | Assertion |
+|---|---|
+| profile copy | description/permissions/tools/settings/AGENTS/skills are copied; `employee.json` is regenerated with a new name, `active: true`, generation 1 and new timestamps |
+| excluded content | the clone has exactly one session file; `gen-0002.jsonl`, `models-store.json`, `trust.json`, `bin/`, `pi-web-access/` never appear and are reported in `excluded` |
+| wrapper identity | the regenerated wrapper contains the clone's name and **published** directory (never the staging path) — a regression test that caught a real staging-path leak |
+| source immutability | a full recursive sha256 tree of the source is identical before and after a clone (no generation repair, no write) |
+| settings filter | host/runtime keys are dropped with `clone-settings-filtered`; `defaultTools`, `compaction`, model/thinking and custom keys survive |
+| AGENTS rules | template → regenerated; custom → byte-identical copy + `clone-agents-copied`; missing → neutral template + `clone-agents-missing`; `--agents` overrides |
+| custom wrapper | `EMPLOYEE_EXTENSION_CUSTOM`, nothing created, source unchanged |
+| name rules | conflict `EMPLOYEE_ALREADY_EXISTS`; same name `INVALID_INPUT`; invalid name `INVALID_NAME`; missing source `EMPLOYEE_NOT_FOUND` |
+| locking | a held or queued source lock fails fast with `EMPLOYEE_BUSY`; the clone keeps working once idle; a failed clone releases both locks (`tryAcquire` on the company lock succeeds immediately) |
+| rollback | a failure inside the profile writer (invalid skill name) leaves no published employee, no `.clone-*` staging directory, and an unchanged source |
+| inactive source | allowed, reported (`clone-source-inactive`), and the clone is active |
+| manage permission | copied plus `clone-manage-permission`; `--permission manage=false` drops it |
+| extensions | default: not copied + `clone-extensions-skipped`; `--with-extensions`: copied (except the wrapper) + `copiedExtensions` |
+| symlink containment | a skill symlink and an extension symlink pointing outside the profile are skipped with warnings |
+| result shape | `resources[].target` points at the published profile; `copied`/`excluded`/`warnings` are stable and covered by the CLI `--json` test |
+
+### 18.3 Real CLI evidence (compiled `dist/cli.js`)
+
+A throwaway workspace (`rteam init` + `recruit alice` with a custom skill,
+`extensions/custom-tool.ts`, `trust.json`, `models-store.json`,
+`gen-0002.jsonl`) was cloned with the compiled CLI:
+
+```text
+$ rteam clone alice bob
+Cloned alice -> bob
+Directory: /tmp/rteam-clone-smoke-…/.rteam/employees/bob
+Session: …/bob/sessions/gen-0001.jsonl (generation 1)
+Copied: description, permissions, tools, settings.json, AGENTS.md, skills/review
+Not copied: models-store.json, trust.json
+rteam: warning: The clone has the "manage" permission, so it can change .rteam/ like "alice" does [clone-manage-permission]
+rteam: warning: Not copied from source extensions/: custom-tool.ts (use --with-extensions to copy them) [clone-extensions-skipped]
+rteam: warning: Not copied from source: models-store.json, trust.json (…) [clone-excluded]
+```
+
+The resulting profile contains `AGENTS.md`, `auth.json`/`models.json` symlinks,
+`extensions/rteam-agent.ts` (`"employee": "bob"`, `"employeeDir": ".../employees/bob"`),
+`sessions/gen-0001.jsonl`, `settings.json` (model + thinking preserved),
+`skills/review/{SKILL.md,checklist.md}` — and no history, caches or trust file.
+The source tree hash was unchanged, `rteam doctor` reported 8 ok / 0 warnings,
+and repeated runs left no `.clone-*` staging directory behind.
+
+Error paths verified with the same binary: conflict, same name, custom wrapper
+and missing source all exit 1 with a hint and create nothing.
+
+### 18.4 Manual acceptance matrix (⏳ pending)
+
+| # | Scenario | Status | Expected observation |
+|---|---|---|---|
+| 1 | Clone an employee in a real TUI session, then `rteam chat` the clone | ⏳ pending | the clone starts with an empty session and the copied configuration applied |
+| 2 | Clone via the employee-side `rteam` action from a `manage` employee | ⏳ pending | tool result reports the clone; no progress widget appears |
+| 3 | Clone while the source is running a delegate | ⏳ pending | immediate `EMPLOYEE_BUSY`, no new directory |
+| 4 | `--with-extensions` clone whose extension registers a custom tool | ⏳ pending | the tool loads in the clone and not in a default clone |
+| 5 | Clone a custom-`AGENTS.md` employee and read the warning in the TUI | ⏳ pending | warning lists the stale source name |
+
+### 18.5 Boundaries and known gaps
+
+- **Not a hot-cache reuse.** The clone has new paths, a new wrapper and a new
+  session, so pi's system prompt/tool prefix cache starts cold; cloning does not
+  inherit the source's cache.
+- **Custom `AGENTS.md` is copied verbatim.** It may reference the source name,
+  directory or absolute paths; the warning is the only signal, rteam never
+  rewrites operator text.
+- **Extension files are opt-in** because they execute arbitrary code on start.
+  `tools.extensions` entries whose files were not copied only produce a warning.
+- **Settings filtering is a fixed list.** An operator-defined key that happens to
+  describe host state is copied; use `--setting` to remove/override it.
+- **Credentials are re-linked, not cloned.** A source profile that pointed
+  elsewhere gets `clone-resource-target-dropped` and the configured global agent
+  dir instead.
+- **Inactive sources can be cloned** and the clone is created active; the
+  `clone-source-inactive` warning is the only trace of the source's state.
+- **The clone never inherits the source chat overlay**, locks or runtime
+  directory; those are company-level or name-derived.

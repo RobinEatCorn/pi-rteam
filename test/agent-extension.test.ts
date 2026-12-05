@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -413,6 +413,7 @@ test("permissions gate delegate, consult, compact_other, and manage actions", as
       { action: "consult", target: "bob", question: "x" },
       { action: "compact", target: "bob" },
       { action: "recruit", target: "carol" },
+      { action: "clone", target: "bob", name: "carol" },
     ]) {
       const result = await invoke(harness, params, fake.context);
       assert.equal(result.isError, true);
@@ -496,6 +497,88 @@ test("manage actions recruit, update, show, history, and fire through the tool",
   } finally {
     if (previous === undefined) delete process.env.RTEAM_GLOBAL_AGENT_DIR;
     else process.env.RTEAM_GLOBAL_AGENT_DIR = previous;
+    workspace.cleanup();
+  }
+});
+
+test("clone action copies an idle employee and refuses self-clone and bad params", async () => {
+  const workspace = makeWorkspace();
+  try {
+    recruitTestEmployee(workspace, "alice", { description: "source employee" });
+    recruitTestEmployee(workspace, "bob", { description: "copy me" });
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const cloned = await invoke(harness, { action: "clone", target: "bob", name: "carol" }, fake.context);
+    assert.equal(cloned.isError, undefined, cloned.content[0]?.text);
+    assert.match(cloned.content[0]?.text ?? "", /Cloned bob -> carol/);
+    const cloneDetails = cloned.details as
+      | { result?: { name?: string; generation?: number; employeeDir?: string } }
+      | undefined;
+    assert.equal(cloneDetails?.result?.name, "carol");
+    assert.equal(cloneDetails?.result?.generation, 1);
+    const clonedEmployee = loadEmployee(workspace.root, "carol");
+    assert.equal(clonedEmployee.metadata.name, "carol");
+    assert.equal(clonedEmployee.metadata.description, "copy me");
+    assert.deepEqual(
+      readdirSync(join(workspace.root, ".rteam", "employees", "carol", "sessions")),
+      ["gen-0001.jsonl"],
+    );
+
+    // An employee holds its own lock, so cloning itself is rejected up front.
+    const self = await invoke(harness, { action: "clone", target: "alice", name: "dave" }, fake.context);
+    assert.equal(self.isError, true);
+    assert.match(self.content[0]?.text ?? "", /cannot clone itself/);
+    assert.equal(existsSync(join(workspace.root, ".rteam", "employees", "dave")), false);
+
+    const missingName = await invoke(harness, { action: "clone", target: "bob" }, fake.context);
+    assert.equal(missingName.isError, true);
+    assert.match(missingName.content[0]?.text ?? "", /requires name/);
+
+    const manyTargets = await invoke(
+      harness,
+      { action: "clone", target: ["bob", "carol"], name: "dave" },
+      fake.context,
+    );
+    assert.equal(manyTargets.isError, true);
+    assert.match(manyTargets.content[0]?.text ?? "", /exactly one employee/);
+
+    const conflict = await invoke(harness, { action: "clone", target: "bob", name: "carol" }, fake.context);
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0]?.text ?? "", /already exists/);
+  } finally {
+    workspace.cleanup();
+  }
+});
+
+test("clone action fails fast when the source is busy", async () => {
+  const workspace = makeWorkspace();
+  const { createEmployeeLock } = await import("../src/lock.js");
+  try {
+    recruitTestEmployee(workspace, "alice");
+    recruitTestEmployee(workspace, "bob");
+    updateEmployee(workspace.root, "alice", { permissions: { manage: true } });
+    const harness = makeHarness(workspace.root, "alice");
+    const fake = makeContext("rpc", workspace.root);
+
+    const lock = createEmployeeLock(join(workspace.root, ".rteam"), "bob");
+    const handle = await lock.acquire({ timeoutMs: 2_000 });
+    try {
+      const started = Date.now();
+      const result = await invoke(
+        harness,
+        { action: "clone", target: "bob", name: "carol", lockTimeoutSeconds: 1 },
+        fake.context,
+      );
+      assert.equal(result.isError, true);
+      assert.match(result.content[0]?.text ?? "", /EMPLOYEE_BUSY/);
+      assert.ok(Date.now() - started < 10_000, "a busy clone must not queue behind the task");
+      assert.equal(existsSync(join(workspace.root, ".rteam", "employees", "carol")), false);
+    } finally {
+      await handle.release();
+    }
+  } finally {
     workspace.cleanup();
   }
 });

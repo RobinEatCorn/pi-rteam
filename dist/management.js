@@ -1,8 +1,12 @@
+import { existsSync } from "node:fs";
 import { companyPaths } from "./company.js";
 import { createCompanyLock, createEmployeeLock } from "./lock.js";
+import { employeePaths } from "./employee.js";
 import { loadEmployee } from "./employee.js";
+import { validateEmployeeName } from "./names.js";
 import { RteamError } from "./errors.js";
 import { fireEmployee, updateEmployee } from "./operations.js";
+import { cloneEmployee } from "./clone.js";
 import { describeAbandonedLockScope, renameEmployee, } from "./rename.js";
 import { recruitEmployee } from "./scaffold.js";
 /**
@@ -173,5 +177,54 @@ export async function renameEmployeeLocked(workspaceRoot, oldName, newName, opti
 }
 function companyDirOf(workspaceRoot) {
     return companyPaths(workspaceRoot).companyDir;
+}
+/**
+ * Clone an employee profile.
+ *
+ * Lock order is company -> source employee, like every other management path.
+ * The source lock is a non-blocking `tryAcquire`: cloning reads a snapshot, so a
+ * busy (or queued) source fails fast with `EMPLOYEE_BUSY` instead of queueing
+ * behind a long task and never interrupts it. The clone itself is written to a
+ * hidden staging directory and published with a single rename, so a failure
+ * leaves neither a partial employee nor a modified source behind.
+ */
+export async function cloneEmployeeLocked(workspaceRoot, sourceName, input, options = {}) {
+    const companyDir = companyDirOf(workspaceRoot);
+    // Resolve the name without loading the source: `loadEmployee` may repair a
+    // generation pointer, and a clone must be read-only for its source.
+    const source = validateEmployeeName(sourceName);
+    if (!existsSync(employeePaths(workspaceRoot, source).employeeDir)) {
+        throw new RteamError("EMPLOYEE_NOT_FOUND", `Employee "${source}" does not exist`, {
+            hint: "Use `rteam list` to see employees.",
+        });
+    }
+    const companyLock = createCompanyLock(companyDir);
+    const company = await companyLock.acquire(acquireOptions(options));
+    try {
+        const employeeLock = createEmployeeLock(companyDir, source);
+        const employee = await employeeLock.tryAcquire({
+            staleMs: 0,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+        if (!employee) {
+            throw new RteamError("EMPLOYEE_BUSY", `Employee "${source}" is busy; clone only runs while it is idle`, {
+                hint: "Wait for the running task (or `rteam chat`) to finish, then retry. " +
+                    "Cloning never queues behind a task and never interrupts one.",
+            });
+        }
+        try {
+            return cloneEmployee(workspaceRoot, source, {
+                ...input,
+                ...(options.now === undefined ? {} : { now: options.now }),
+                ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+            });
+        }
+        finally {
+            await employee.release();
+        }
+    }
+    finally {
+        await company.release();
+    }
 }
 //# sourceMappingURL=management.js.map

@@ -343,6 +343,88 @@ function installSkills(employeeDir, skills) {
 function writePlaceholder(path) {
     writeFileAtomicSync(path, "", { overwrite: false, mode: 0o600 });
 }
+/**
+ * Materialise a complete employee profile in `options.employeeDir`.
+ *
+ * The directory must not exist yet; it is created here and removed again when
+ * any step fails, so a caller never observes a half-written profile. `recruit`
+ * passes the final directory, `clone` passes a staging directory that is
+ * published with a single `rename` once everything has been written.
+ */
+export function createEmployeeProfile(options) {
+    const { employeeDir, name } = options;
+    const now = options.now;
+    try {
+        mkdirSync(employeeDir, { recursive: false });
+    }
+    catch (error) {
+        throw new RteamError("EMPLOYEE_ALREADY_EXISTS", `Cannot create employee directory ${employeeDir}: ${asErrorMessage(error)}`, {
+            cause: error,
+        });
+    }
+    const warnings = [...(options.warnings ?? [])];
+    const resources = [];
+    let sessionFile;
+    try {
+        ensureDir(join(employeeDir, "sessions"));
+        ensureDir(join(employeeDir, "skills"));
+        ensureDir(join(employeeDir, "extensions"));
+        writePlaceholder(join(employeeDir, "skills", ".gitkeep"));
+        writePlaceholder(join(employeeDir, "extensions", ".gitkeep"));
+        // A fresh profile has no wrapper yet, so writing it directly is equivalent
+        // to `ensureRteamAgentExtension` - but it lets a clone bake the published
+        // directory into the identity while the files are still staged.
+        writeFileAtomicSync(join(employeeDir, "extensions", RTEAM_AGENT_EXTENSION_FILE), renderRteamAgentExtension({
+            employee: name,
+            workspaceRoot: options.workspaceRoot,
+            companyDir: options.companyDir,
+            employeeDir: options.identityEmployeeDir ?? employeeDir,
+        }), { overwrite: true, mode: 0o600 });
+        const initial = createInitialGeneration({
+            employeeDir,
+            workspaceRoot: options.workspaceRoot,
+            index: 1,
+            now: new Date(now),
+        });
+        sessionFile = join(employeeDir, initial.file);
+        writeFileAtomicSync(join(employeeDir, "AGENTS.md"), options.agentsMd, { overwrite: false, mode: 0o600 });
+        writeJsonAtomicSync(join(employeeDir, "settings.json"), options.settings, { overwrite: false, mode: 0o600 });
+        installSkills(employeeDir, options.skills);
+        const globalAgentDir = resolve(options.globalAgentDir ?? defaultGlobalAgentDir());
+        for (const resource of ["auth.json", "models.json"]) {
+            const linked = linkOrCopyResource({ employeeDir, globalAgentDir, resource });
+            resources.push(linked.result);
+            warnings.push(...linked.warnings);
+        }
+        const metadata = {
+            schemaVersion: EMPLOYEE_SCHEMA_VERSION,
+            name,
+            description: options.description,
+            createdAt: now,
+            updatedAt: now,
+            active: options.active ?? true,
+            generation: {
+                current: 1,
+                currentFile: initial.file,
+                generations: [initial.record],
+            },
+            permissions: options.permissions,
+            tools: options.tools,
+            runtime: { lastActiveAt: null },
+        };
+        writeJsonAtomicSync(join(employeeDir, "employee.json"), metadata, { overwrite: false, mode: 0o600 });
+    }
+    catch (error) {
+        try {
+            rmSync(employeeDir, { recursive: true, force: true });
+        }
+        catch {
+            // leave the incomplete profile for manual inspection if cleanup fails
+        }
+        throw error;
+    }
+    return { sessionFile, resources, warnings };
+}
 export function recruitEmployee(input, options = {}) {
     const name = validateEmployeeName(input.name);
     const paths = ensureCompanyForWrite(options.workspaceRoot);
@@ -359,76 +441,27 @@ export function recruitEmployee(input, options = {}) {
         throw new RteamError("INVALID_SETTINGS", `Invalid tool configuration: ${allowlist.errors.map((entry) => entry.message).join("; ")}`);
     }
     const agentsMd = input.agentsMd ?? renderAgentsMd(name);
-    try {
-        mkdirSync(employeeDir, { recursive: false });
-    }
-    catch (error) {
-        throw new RteamError("EMPLOYEE_ALREADY_EXISTS", `Cannot create employee directory ${employeeDir}: ${asErrorMessage(error)}`, {
-            cause: error,
-        });
-    }
-    const warnings = [...allowlist.warnings];
-    const resources = [];
-    try {
-        ensureDir(join(employeeDir, "sessions"));
-        ensureDir(join(employeeDir, "skills"));
-        ensureDir(join(employeeDir, "extensions"));
-        writePlaceholder(join(employeeDir, "skills", ".gitkeep"));
-        writePlaceholder(join(employeeDir, "extensions", ".gitkeep"));
-        ensureRteamAgentExtension({
-            employee: name,
-            workspaceRoot: paths.workspaceRoot,
-            companyDir: paths.companyDir,
-            employeeDir,
-        });
-        const initial = createInitialGeneration({
-            employeeDir,
-            workspaceRoot: paths.workspaceRoot,
-            index: 1,
-            now: new Date(now),
-        });
-        writeFileAtomicSync(join(employeeDir, "AGENTS.md"), agentsMd, { overwrite: false, mode: 0o600 });
-        writeJsonAtomicSync(join(employeeDir, "settings.json"), settings, { overwrite: false, mode: 0o600 });
-        installSkills(employeeDir, input.skills);
-        const globalAgentDir = resolve(options.globalAgentDir ?? defaultGlobalAgentDir());
-        for (const resource of ["auth.json", "models.json"]) {
-            const linked = linkOrCopyResource({ employeeDir, globalAgentDir, resource });
-            resources.push(linked.result);
-            warnings.push(...linked.warnings);
-        }
-        const metadata = {
-            schemaVersion: EMPLOYEE_SCHEMA_VERSION,
-            name,
-            description: input.description ?? "",
-            createdAt: now,
-            updatedAt: now,
-            active: true,
-            generation: {
-                current: 1,
-                currentFile: initial.file,
-                generations: [initial.record],
-            },
-            permissions,
-            tools,
-            runtime: { lastActiveAt: null },
-        };
-        writeJsonAtomicSync(join(employeeDir, "employee.json"), metadata, { overwrite: false, mode: 0o600 });
-    }
-    catch (error) {
-        try {
-            rmSync(employeeDir, { recursive: true, force: true });
-        }
-        catch {
-            // leave the incomplete profile for manual inspection if cleanup fails
-        }
-        throw error;
-    }
+    const created = createEmployeeProfile({
+        workspaceRoot: paths.workspaceRoot,
+        companyDir: paths.companyDir,
+        employeeDir,
+        name,
+        now,
+        permissions,
+        tools,
+        settings,
+        agentsMd,
+        description: input.description ?? "",
+        ...(input.skills === undefined ? {} : { skills: input.skills }),
+        ...(options.globalAgentDir === undefined ? {} : { globalAgentDir: options.globalAgentDir }),
+        warnings: allowlist.warnings,
+    });
     const employee = loadEmployee(paths.workspaceRoot, name);
     return {
         employee,
         sessionFile: employee.currentGenerationPath,
-        resources,
-        warnings: [...warnings, ...employee.warnings],
+        resources: created.resources,
+        warnings: [...created.warnings, ...employee.warnings],
     };
 }
 /** Read settings.json if present, used by update tests and future CLI commands. */

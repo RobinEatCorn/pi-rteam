@@ -1,5 +1,5 @@
 import { type RenameEmployeeResult } from "./rename.js";
-import type { FireEmployeeInput, FireEmployeeResult, RecruitEmployeeInput, RecruitEmployeeResult, UpdateEmployeeInput, UpdateEmployeeResult } from "./types.js";
+import type { CloneEmployeeInput, CloneEmployeeResult, FireEmployeeInput, FireEmployeeResult, RecruitEmployeeInput, RecruitEmployeeResult, UpdateEmployeeInput, UpdateEmployeeResult } from "./types.js";
 /**
  * Company-level mutation (recruit/update/fire) lock policy.
  *
@@ -30,6 +30,11 @@ export interface FireOptions extends ManagementLockOptions {
 export interface RenameOptions extends ManagementLockOptions {
     now?: Date;
 }
+export interface CloneOptions extends ManagementLockOptions {
+    workspaceRoot?: string;
+    globalAgentDir?: string;
+    now?: Date;
+}
 /**
  * `recruit` only needs the company lock: the employee does not exist yet.
  */
@@ -56,4 +61,15 @@ export declare function fireEmployeeLocked(workspaceRoot: string, name: string, 
  * deadlock against `delegate`/`compact`, which only take the employee lock.
  */
 export declare function renameEmployeeLocked(workspaceRoot: string, oldName: string, newName: string, options?: RenameOptions): Promise<RenameEmployeeResult>;
+/**
+ * Clone an employee profile.
+ *
+ * Lock order is company -> source employee, like every other management path.
+ * The source lock is a non-blocking `tryAcquire`: cloning reads a snapshot, so a
+ * busy (or queued) source fails fast with `EMPLOYEE_BUSY` instead of queueing
+ * behind a long task and never interrupts it. The clone itself is written to a
+ * hidden staging directory and published with a single rename, so a failure
+ * leaves neither a partial employee nor a modified source behind.
+ */
+export declare function cloneEmployeeLocked(workspaceRoot: string, sourceName: string, input: CloneEmployeeInput, options?: CloneOptions): Promise<CloneEmployeeResult>;
 //# sourceMappingURL=management.d.ts.map
